@@ -153,7 +153,7 @@ public final class AeroCloakingCoreClient {
         }
 
         // DITHER keeps the normal Minecraft/Sable target outline.
-        if (!CloakingClient.getRenderMode(subLevel).isAlpha()) {
+        if (!CloakingClient.getWorldAlphaRenderMode(subLevel).isAlpha()) {
             return;
         }
 

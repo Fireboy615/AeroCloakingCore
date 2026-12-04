@@ -619,12 +619,15 @@ public final class CloakingManager {
                 effectiveRpm
         );
 
-        double fullyCloakedDistance = calculateFullyCloakedDistance(
+        double minimumRevealDistance = calculateFullyCloakedDistance(
                 serverSettings.fullyVisibleDistance(),
                 serverSettings.revealDistanceMultiplier(),
                 blockCount,
                 effectiveRpm
         );
+        double fullyCloakedDistance = minimumRevealDistance > serverSettings.fullyVisibleDistance()
+                ? system.settings.resolveRevealDistance(minimumRevealDistance)
+                : minimumRevealDistance;
 
         system.blockCount = blockCount;
         system.totalPotentialCapacity = totalPotentialCapacity;
@@ -645,7 +648,8 @@ public final class CloakingManager {
                     effectiveRpm,
                     efficiencyFactor,
                     transitionDuration,
-                    fullyCloakedDistance
+                    fullyCloakedDistance,
+                    minimumRevealDistance
             );
         }
 

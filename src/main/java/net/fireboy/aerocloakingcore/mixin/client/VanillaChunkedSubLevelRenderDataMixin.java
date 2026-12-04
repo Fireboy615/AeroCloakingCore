@@ -8,6 +8,7 @@ import dev.ryanhcode.sable.sublevel.ClientSubLevel;
 
 import net.fireboy.aerocloakingcore.client.AlphaSubLevelRenderQueue;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisNativeAlphaTerrain;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
 
 import net.minecraft.client.renderer.RenderType;
@@ -149,57 +150,26 @@ public abstract class VanillaChunkedSubLevelRenderDataMixin {
         aerocloakingcore$changedBlendEnabled = false;
         aerocloakingcore$usingConstantAlphaBlend = false;
 
-        float cloakStrength =
-                CloakingClient.getViewerCloakStrength(subLevel);
-
         aerocloakingcore$cloakUniformLocation =
                 aerocloakingcore$getCloakUniformLocation(shader);
 
-        CloakRenderMode renderMode =
-                CloakingClient.getRenderMode(subLevel);
-
-        /*
-         * Entity occlusion is a pure geometry/depth replay. Do not apply
-         * either dither discard or alpha fading here; transparent texels from
-         * the block's own texture still behave normally through the vanilla
-         * shader, but cloak strength itself cannot punch holes in this mask.
-         */
-        if (AlphaSubLevelRenderQueue.isEntityOcclusionDepthPass()) {
+        // Depth replays keep the original block cutout at every cloak strength.
+        if (AlphaSubLevelRenderQueue.isTerrainDepthOnlyPass() || IrisNativeAlphaTerrain.isDrawing()) {
             if (aerocloakingcore$cloakUniformLocation >= 0) {
                 GL20C.glUniform1f(aerocloakingcore$cloakUniformLocation, 0.0F);
             }
             return;
         }
 
-
-        // -------------------------------------------------------------
-        // DITHER MODE
-        // -------------------------------------------------------------
+        float cloakStrength = CloakingClient.getViewerCloakStrength(subLevel);
+        CloakRenderMode renderMode = CloakingClient.getWorldAlphaRenderMode(subLevel);
 
         if (renderMode == CloakRenderMode.DITHER) {
-
-            /*
-             * Normal colour rendering uses the configured cloak strength.
-             * During the late occlusion-only replay, however, write the FULL
-             * solid/cutout shell to depth.  The visible colour pass is still
-             * dithered; this only stops interior direct effects (especially the
-             * burner flame) from showing through those temporary pixel holes.
-             */
-            float ditherStrength =
-                    AlphaSubLevelRenderQueue.isDitherOcclusionDepthPass()
-                            ? 0.0F
-                            : cloakStrength;
-
             if (aerocloakingcore$cloakUniformLocation >= 0) {
-                GL20C.glUniform1f(
-                        aerocloakingcore$cloakUniformLocation,
-                        ditherStrength
-                );
+                GL20C.glUniform1f(aerocloakingcore$cloakUniformLocation, cloakStrength);
             }
-
             return;
         }
-
 
         // -------------------------------------------------------------
         // ALPHA MODE

@@ -12,8 +12,14 @@ public record CloakingCoreSettings(
         float cloakStrength,
         CloakRenderMode renderMode,
         boolean cloakConnectedSubLevels,
-        boolean cloakRopeConnectedSubLevels
+        boolean cloakRopeConnectedSubLevels,
+        int extraRevealBlocks,
+        int revealTargetCenti,
+        int fullyRevealedTargetCenti
 ) {
+    public static final double MIN_REVEAL_GAP = 0.01;
+    private static final int LEGACY_MAX_EXTRA_REVEAL_BLOCKS = 8;
+    private static final int AUTOMATIC_REVEAL_TARGET = -1;
 
     /**
      * Normal physical connections (swivels, docking connectors, etc.) inherit
@@ -24,7 +30,10 @@ public record CloakingCoreSettings(
             0.0F,
             CloakRenderMode.DITHER,
             true,
-            false
+            false,
+            0,
+            AUTOMATIC_REVEAL_TARGET,
+            AUTOMATIC_REVEAL_TARGET
     );
 
     public CloakingCoreSettings normalized() {
@@ -32,7 +41,10 @@ public record CloakingCoreSettings(
                 clamp(cloakStrength, 0.0F, 1.0F),
                 renderMode == null ? CloakRenderMode.DITHER : renderMode,
                 cloakConnectedSubLevels,
-                cloakRopeConnectedSubLevels
+                cloakRopeConnectedSubLevels,
+                Math.clamp(extraRevealBlocks, 0, LEGACY_MAX_EXTRA_REVEAL_BLOCKS),
+                Math.max(AUTOMATIC_REVEAL_TARGET, revealTargetCenti),
+                Math.max(AUTOMATIC_REVEAL_TARGET, fullyRevealedTargetCenti)
         );
     }
 
@@ -41,7 +53,10 @@ public record CloakingCoreSettings(
                 value,
                 renderMode,
                 cloakConnectedSubLevels,
-                cloakRopeConnectedSubLevels
+                cloakRopeConnectedSubLevels,
+                extraRevealBlocks,
+                revealTargetCenti,
+                fullyRevealedTargetCenti
         ).normalized();
     }
 
@@ -50,7 +65,10 @@ public record CloakingCoreSettings(
                 cloakStrength,
                 value,
                 cloakConnectedSubLevels,
-                cloakRopeConnectedSubLevels
+                cloakRopeConnectedSubLevels,
+                extraRevealBlocks,
+                revealTargetCenti,
+                fullyRevealedTargetCenti
         ).normalized();
     }
 
@@ -62,8 +80,37 @@ public record CloakingCoreSettings(
                 cloakStrength,
                 renderMode,
                 cloakConnectedSubLevels,
-                cloakRopeConnectedSubLevels
+                cloakRopeConnectedSubLevels,
+                extraRevealBlocks,
+                revealTargetCenti,
+                fullyRevealedTargetCenti
         ).normalized();
+    }
+
+    public CloakingCoreSettings withRevealTarget(int targetCenti) {
+        return new CloakingCoreSettings(
+                cloakStrength, renderMode, cloakConnectedSubLevels, cloakRopeConnectedSubLevels,
+                0, targetCenti, fullyRevealedTargetCenti
+        ).normalized();
+    }
+
+    public CloakingCoreSettings withFullyRevealedTarget(int targetCenti) {
+        return new CloakingCoreSettings(
+                cloakStrength, renderMode, cloakConnectedSubLevels, cloakRopeConnectedSubLevels,
+                extraRevealBlocks, revealTargetCenti, targetCenti
+        ).normalized();
+    }
+
+    public double resolveFullyRevealedDistance(double minimum, double fullyInvisible) {
+        return Math.clamp(fullyRevealedTargetCenti / 100.0, minimum,
+                Math.max(minimum, fullyInvisible - MIN_REVEAL_GAP));
+    }
+
+    public double resolveRevealDistance(double minimum) {
+        if (revealTargetCenti == AUTOMATIC_REVEAL_TARGET) {
+            return minimum + extraRevealBlocks;
+        }
+        return Math.max(revealTargetCenti / 100.0, minimum);
     }
 
     public void write(RegistryFriendlyByteBuf buffer) {
@@ -72,6 +119,9 @@ public record CloakingCoreSettings(
         buffer.writeVarInt(value.renderMode().ordinal());
         buffer.writeBoolean(value.cloakConnectedSubLevels());
         buffer.writeBoolean(value.cloakRopeConnectedSubLevels());
+        buffer.writeVarInt(value.extraRevealBlocks());
+        buffer.writeVarInt(value.revealTargetCenti());
+        buffer.writeVarInt(value.fullyRevealedTargetCenti());
     }
 
     public static CloakingCoreSettings read(RegistryFriendlyByteBuf buffer) {
@@ -83,7 +133,10 @@ public record CloakingCoreSettings(
                         CloakRenderMode.DITHER
                 ),
                 buffer.readBoolean(),
-                buffer.readBoolean()
+                buffer.readBoolean(),
+                buffer.readVarInt(),
+                buffer.readVarInt(),
+                buffer.readVarInt()
         ).normalized();
     }
 
@@ -91,6 +144,9 @@ public record CloakingCoreSettings(
         CloakingCoreSettings value = normalized();
         tag.putFloat("CloakStrength", value.cloakStrength());
         tag.putString("RenderMode", value.renderMode().name());
+        tag.putInt("ExtraRevealBlocks", value.extraRevealBlocks());
+        tag.putInt("RevealTargetCenti", value.revealTargetCenti());
+        tag.putInt("FullyRevealedTargetCenti", value.fullyRevealedTargetCenti());
         tag.putBoolean(
                 "CloakConnectedSubLevels",
                 value.cloakConnectedSubLevels()
@@ -130,7 +186,10 @@ public record CloakingCoreSettings(
                         DEFAULT.renderMode()
                 ),
                 connected,
-                ropes
+                ropes,
+                tag.getInt("ExtraRevealBlocks"),
+                tag.contains("RevealTargetCenti") ? tag.getInt("RevealTargetCenti") : AUTOMATIC_REVEAL_TARGET,
+                tag.contains("FullyRevealedTargetCenti") ? tag.getInt("FullyRevealedTargetCenti") : AUTOMATIC_REVEAL_TARGET
         ).normalized();
     }
 

@@ -38,6 +38,8 @@ public final class BlockEntityCloakRenderQueue {
     private static final int BUFFER_SIZE = 786_432;
 
     private static final List<DeferredRender> QUEUE = new ArrayList<>();
+    private static final List<DeferredRender> IRIS_ALPHA_QUEUE = new ArrayList<>();
+    private static final List<DeferredRender> IRIS_SURFACE_QUEUE = new ArrayList<>();
     private static final List<DeferredLinkage> LINKAGE_QUEUE = new ArrayList<>();
 
     /**
@@ -69,11 +71,14 @@ public final class BlockEntityCloakRenderQueue {
 
     public static void beginFrame() {
         QUEUE.clear();
+        IRIS_ALPHA_QUEUE.clear();
+        IRIS_SURFACE_QUEUE.clear();
         LINKAGE_QUEUE.clear();
     }
 
     public static <T extends BlockEntity> void renderDitherNow(
             BlockEntityRenderer<T> renderer,
+            BlockEntityRenderer<T> immediateRender,
             T blockEntity,
             float partialTick,
             PoseStack poseStack,
@@ -112,7 +117,7 @@ public final class BlockEntityCloakRenderQueue {
         }
 
         renderIsolated(
-                renderer,
+                immediateRender,
                 blockEntity,
                 partialTick,
                 poseStack,
@@ -133,7 +138,11 @@ public final class BlockEntityCloakRenderQueue {
             float cloakStrength,
             CloakRenderMode renderMode
     ) {
-        QUEUE.add(
+        List<DeferredRender> queue = QUEUE;
+        if (IrisCloakCompat.hasLateAlphaPass()) {
+            queue = renderMode.usesSurfaceDepthPrepass() ? IRIS_SURFACE_QUEUE : IRIS_ALPHA_QUEUE;
+        }
+        queue.add(
                 new DeferredRender(
                         castRenderer(renderer),
                         blockEntity,
@@ -162,12 +171,25 @@ public final class BlockEntityCloakRenderQueue {
         ));
     }
 
-    public static boolean isEmpty() {
-        return QUEUE.isEmpty() && LINKAGE_QUEUE.isEmpty();
+    static boolean hasIrisAlphaQueued() {
+        return !IRIS_ALPHA_QUEUE.isEmpty() || !IRIS_SURFACE_QUEUE.isEmpty() || !LINKAGE_QUEUE.isEmpty();
     }
 
     public static void renderQueued() {
-        if (QUEUE.isEmpty() && LINKAGE_QUEUE.isEmpty()) {
+        renderQueued(QUEUE, !IrisCloakCompat.hasLateAlphaPass());
+    }
+
+    static void renderIrisAlphaQueued() {
+        renderQueued(IRIS_ALPHA_QUEUE, false);
+    }
+
+    static void renderIrisSurfaceQueued() {
+        renderQueued(IRIS_SURFACE_QUEUE, true);
+    }
+
+    private static void renderQueued(List<DeferredRender> queue, boolean drawLinkages) {
+        boolean hasLinkages = drawLinkages && !LINKAGE_QUEUE.isEmpty();
+        if (queue.isEmpty() && !hasLinkages) {
             return;
         }
 
@@ -183,21 +205,21 @@ public final class BlockEntityCloakRenderQueue {
 
             RenderSystem.depthMask(true);
 
-            for (int i = 0; i < QUEUE.size();) {
-                DeferredRender deferred = QUEUE.get(i);
+            for (int i = 0; i < queue.size();) {
+                DeferredRender deferred = queue.get(i);
 
                 // Preserve queue order and shader state. Only neighbouring
                 // Simulated rope BERs with identical ALPHA cloak parameters
                 // can share a batch; non-rope/Burner draws remain isolated.
                 if (isRopeBatchCandidate(deferred)) {
                     int end = i + 1;
-                    while (end < QUEUE.size()
-                            && sameRopeBatch(deferred, QUEUE.get(end))) {
+                    while (end < queue.size()
+                            && sameRopeBatch(deferred, queue.get(end))) {
                         end++;
                     }
 
                     if (end - i > 1) {
-                        renderRopesBatched(i, end, deferred);
+                        renderRopesBatched(queue, i, end, deferred);
                         i = end;
                         continue;
                     }
@@ -220,12 +242,14 @@ public final class BlockEntityCloakRenderQueue {
             // through the per-endpoint fading adapter. Their gradients are
             // already baked into the vertex alpha, so a single neutral cloak
             // shader state and a single late buffer flush can serve the batch.
-            if (!LINKAGE_QUEUE.isEmpty()) {
+            if (hasLinkages) {
                 renderLinkagesBatched();
             }
         } finally {
-            QUEUE.clear();
-            LINKAGE_QUEUE.clear();
+            queue.clear();
+            if (drawLinkages) {
+                LINKAGE_QUEUE.clear();
+            }
 
             Minecraft.getInstance()
                     .getMainRenderTarget()
@@ -319,7 +343,7 @@ public final class BlockEntityCloakRenderQueue {
      * connector knot and rotating winch components are combined here.
      */
     private static void renderRopesBatched(
-            int first, int end, DeferredRender settings
+            List<DeferredRender> queue, int first, int end, DeferredRender settings
     ) {
         var profiler = Minecraft.getInstance().getProfiler();
         profiler.push("aero_rope_ber_batch");
@@ -331,7 +355,7 @@ public final class BlockEntityCloakRenderQueue {
 
             try {
                 for (int i = first; i < end; i++) {
-                    DeferredRender deferred = QUEUE.get(i);
+                    DeferredRender deferred = queue.get(i);
                     profiler.push(profileName(deferred.blockEntity()));
                     try {
                         profiler.push("aero_ber_geometry");

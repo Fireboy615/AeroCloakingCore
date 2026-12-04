@@ -15,7 +15,9 @@ import org.joml.Matrix4f;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 
 import java.util.Iterator;
@@ -24,6 +26,19 @@ import java.util.Iterator;
         targets = "dev.ryanhcode.sable.sublevel.render.dispatcher.VanillaSubLevelRenderDispatcher"
 )
 public abstract class VanillaSubLevelRenderDispatcherMixin {
+
+    @Inject(method = "renderSectionLayer", at = @At(value = "INVOKE",
+            target = "Ldev/ryanhcode/sable/sublevel/render/dispatcher/VanillaSubLevelRenderDispatcher;setupDynamicEffects(Lnet/minecraft/client/renderer/ShaderInstance;ZZ)V",
+            ordinal = 1), require = 0)
+    private void aerocloakingcore$renderIrisTranslucentTerrain(
+            Iterable<ClientSubLevel> ships, RenderType layer, ShaderInstance shader,
+            double cameraX, double cameraY, double cameraZ, Matrix4f modelView, Matrix4f projection,
+            float partialTick, CallbackInfo ci
+    ) {
+        if (layer == RenderType.translucent()) {
+            AlphaSubLevelRenderQueue.renderIrisTranslucentTerrain(shader);
+        }
+    }
 
     @ModifyVariable(
             method = "renderSectionLayer",
@@ -135,7 +150,7 @@ public abstract class VanillaSubLevelRenderDispatcherMixin {
                 CloakingClient.getViewerCloakStrength(subLevel);
 
         CloakRenderMode renderMode =
-                CloakingClient.getRenderMode(subLevel);
+                CloakingClient.getWorldAlphaRenderMode(subLevel);
 
         /*
          * No active cloak.

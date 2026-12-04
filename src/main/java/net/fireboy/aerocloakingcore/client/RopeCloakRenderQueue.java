@@ -392,6 +392,10 @@ public final class RopeCloakRenderQueue {
         ENTITY_OCCLUSION_ROPES.putAll(REFRESHED_ROPES);
     }
 
+    static boolean hasQueuedAlpha() {
+        return !ALPHA_QUEUE.isEmpty();
+    }
+
     public static void renderQueued() {
         if (ALPHA_QUEUE.isEmpty()) {
             return;
@@ -1365,7 +1369,7 @@ public final class RopeCloakRenderQueue {
 
             return new EndpointVisual(
                     CloakingClient.getViewerCloakStrength(subLevel),
-                    CloakingClient.getRenderMode(subLevel)
+                    CloakingClient.getWorldAlphaRenderMode(subLevel)
             );
         }
     }

@@ -124,6 +124,7 @@ public final class AlphaSubLevelRenderQueue {
      */
     private static boolean ditherOcclusionDepthPass;
     private static boolean entityOcclusionDepthPass;
+    private static boolean terrainDepthOnlyPass;
 
     private AlphaSubLevelRenderQueue() {
     }
@@ -164,7 +165,7 @@ public final class AlphaSubLevelRenderQueue {
         }
 
         if (!hasSurfaceDepthLayers && isDepthOccludingLayer(renderType)
-                && CloakingClient.getRenderMode(renderData.getSubLevel())
+                && CloakingClient.getWorldAlphaRenderMode(renderData.getSubLevel())
                 == CloakRenderMode.ALPHA_SURFACE) {
             hasSurfaceDepthLayers = true;
         }
@@ -214,7 +215,8 @@ public final class AlphaSubLevelRenderQueue {
             double cameraY,
             double cameraZ
     ) {
-        if (!isDepthOccludingLayer(renderType)) {
+        // The Iris world pass already writes depth for surviving fragments.
+        if (IrisCloakCompat.isActive() || !isDepthOccludingLayer(renderType)) {
             return;
         }
 
@@ -297,10 +299,6 @@ public final class AlphaSubLevelRenderQueue {
 
     public static boolean hasEntityOcclusionDepth() {
         return !ENTITY_OCCLUSION_QUEUE.isEmpty();
-    }
-
-    public static boolean isEntityOcclusionDepthPass() {
-        return entityOcclusionDepthPass;
     }
 
     /**
@@ -399,8 +397,14 @@ public final class AlphaSubLevelRenderQueue {
         return QUEUE.isEmpty() && DITHER_DEPTH_QUEUE.isEmpty();
     }
 
-    public static boolean isDitherOcclusionDepthPass() {
-        return ditherOcclusionDepthPass;
+    public static boolean isTerrainDepthOnlyPass() {
+        return terrainDepthOnlyPass;
+    }
+
+    public static void renderIrisTranslucentTerrain(ShaderInstance shader) {
+        if (IrisCloakCompat.canQueueAlpha()) {
+            IrisNativeAlphaTerrain.render(shader, QUEUE);
+        }
     }
 
     /**
@@ -431,7 +435,7 @@ public final class AlphaSubLevelRenderQueue {
             for (DeferredSubLevelAlphaRender deferred : DITHER_DEPTH_QUEUE) {
                 var subLevel = deferred.renderData().getSubLevel();
 
-                if (CloakingClient.getRenderMode(subLevel)
+                if (CloakingClient.getWorldAlphaRenderMode(subLevel)
                         != CloakRenderMode.DITHER
                         || CloakingClient.shouldHideSubLevel(subLevel)
                         || !isDepthOccludingLayer(deferred.renderType())) {
@@ -478,7 +482,7 @@ public final class AlphaSubLevelRenderQueue {
             return;
         }
 
-        if (CloakingClient.getRenderMode(targetSubLevel)
+        if (CloakingClient.getWorldAlphaRenderMode(targetSubLevel)
                 != CloakRenderMode.DITHER
                 || CloakingClient.shouldHideSubLevel(targetSubLevel)) {
             return;
@@ -569,7 +573,7 @@ public final class AlphaSubLevelRenderQueue {
 
         try {
             for (DeferredSubLevelAlphaRender deferred : QUEUE) {
-                CloakRenderMode mode = CloakingClient.getRenderMode(
+                CloakRenderMode mode = CloakingClient.getWorldAlphaRenderMode(
                         deferred.renderData().getSubLevel()
                 );
 
@@ -642,7 +646,7 @@ public final class AlphaSubLevelRenderQueue {
             for (DeferredSubLevelAlphaRender deferred : QUEUE) {
                 restoreCapturedGlobals(deferred);
 
-                CloakRenderMode mode = CloakingClient.getRenderMode(
+                CloakRenderMode mode = CloakingClient.getWorldAlphaRenderMode(
                         deferred.renderData().getSubLevel()
                 );
 
@@ -854,15 +858,15 @@ public final class AlphaSubLevelRenderQueue {
                         true
                 );
 
-                deferred.renderData()
-                        .renderChunkedSubLevel(
-                                layer,
-                                shader,
-                                deferred.modelView(),
-                                deferred.cameraX(),
-                                deferred.cameraY(),
-                                deferred.cameraZ()
-                        );
+                terrainDepthOnlyPass = !writeColor;
+                try {
+                    deferred.renderData().renderChunkedSubLevel(
+                            layer, shader, deferred.modelView(),
+                            deferred.cameraX(), deferred.cameraY(), deferred.cameraZ()
+                    );
+                } finally {
+                    terrainDepthOnlyPass = false;
+                }
 
             } finally {
                 /*

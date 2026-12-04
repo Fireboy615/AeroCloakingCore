@@ -136,6 +136,7 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
     private float systemEfficiencyFactor = 1.0F;
     private float systemTransitionDurationSeconds = 0.0F;
     private double systemFullyCloakedDistance = 0.0;
+    private double systemMinimumRevealDistance;
 
     // Starts at 19 so a newly loaded core scans on its first server tick.
     private int checkTimer = SUBLEVEL_CHECK_INTERVAL_TICKS - 1;
@@ -440,6 +441,19 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
         return systemFullyCloakedDistance;
     }
 
+    public double getSystemMinimumRevealDistance() {
+        return systemMinimumRevealDistance;
+    }
+
+    public double getFullyRevealedDistance(double serverMinimum) {
+        return settings.resolveFullyRevealedDistance(serverMinimum, systemFullyCloakedDistance);
+    }
+
+    public int getMinimumRevealTargetCenti(double serverMinimum) {
+        return Math.max((int) Math.round(systemMinimumRevealDistance * 100.0),
+                (int) Math.round(getFullyRevealedDistance(serverMinimum) * 100.0) + 1);
+    }
+
     /**
      * Status codes used by the menu's synced ContainerData.
      * 0 = no Sable sublevel
@@ -558,7 +572,8 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
             float effectiveRpm,
             float efficiencyFactor,
             float transitionDurationSeconds,
-            double fullyCloakedDistance
+            double fullyCloakedDistance,
+            double minimumRevealDistance
     ) {
         int normalizedCoreCount = Math.max(0, coreCount);
         int normalizedBlockCount = Math.max(0, blockCount);
@@ -580,6 +595,7 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
         this.systemEfficiencyFactor = normalizedEfficiency;
         this.systemTransitionDurationSeconds = Math.max(0.0F, transitionDurationSeconds);
         this.systemFullyCloakedDistance = Math.max(0.0, fullyCloakedDistance);
+        this.systemMinimumRevealDistance = minimumRevealDistance;
 
         if (clientStatsChanged && level != null && !level.isClientSide) {
             setChanged();
@@ -710,6 +726,27 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
         // returns early for this block entity. Push the local change to its
         // client copy explicitly so HUD/render state cannot remain stale.
         if (level != null && !level.isClientSide) {
+            sendData();
+        }
+    }
+
+    public void setRevealTarget(boolean fullyRevealed, int targetCenti, double serverMinimum) {
+        CloakingCoreSettings updated;
+        if (fullyRevealed) {
+            int minimum = (int) Math.ceil(serverMinimum * 100.0);
+            int maximum = (int) Math.floor(systemFullyCloakedDistance * 100.0) - 1;
+            if (maximum < minimum) {
+                return;
+            }
+            updated = settings.withFullyRevealedTarget(Math.clamp(targetCenti, minimum, maximum));
+        } else {
+            int minimum = getMinimumRevealTargetCenti(serverMinimum);
+            updated = settings.withRevealTarget(Math.max(targetCenti, minimum));
+        }
+        if (!updated.equals(settings)) {
+            settings = updated;
+            publishSettingsToSystem();
+            setChanged();
             sendData();
         }
     }
@@ -877,6 +914,7 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
             systemEfficiencyFactor = 1.0F;
             systemTransitionDurationSeconds = 0.0F;
             systemFullyCloakedDistance = 0.0;
+            systemMinimumRevealDistance = 0.0;
             checkTimer = SUBLEVEL_CHECK_INTERVAL_TICKS - 1;
         }
     }
@@ -1002,6 +1040,7 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
             systemEfficiencyFactor = 1.0F;
             systemTransitionDurationSeconds = 0.0F;
             systemFullyCloakedDistance = 0.0;
+            systemMinimumRevealDistance = 0.0;
 
             AeroCloakingCore.LOGGER.debug(
                     "Cloaking Core is not currently on a Sable sub-level"
@@ -1120,6 +1159,7 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
         systemEfficiencyFactor = 1.0F;
         systemTransitionDurationSeconds = 0.0F;
         systemFullyCloakedDistance = 0.0;
+        systemMinimumRevealDistance = 0.0;
         checkTimer = SUBLEVEL_CHECK_INTERVAL_TICKS - 1;
     }
 
