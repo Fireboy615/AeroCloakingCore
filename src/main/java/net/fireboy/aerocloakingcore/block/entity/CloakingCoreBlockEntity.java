@@ -928,13 +928,8 @@ public class CloakingCoreBlockEntity extends KineticBlockEntity
         if (checkTimer >= SUBLEVEL_CHECK_INTERVAL_TICKS) {
             checkTimer = 0;
             checkSubLevel();
-        }
-
-        // RPM, overstress state and weighted load can all change between the
-        // once-per-second block scans, so refresh the lightweight system math
-        // every server tick.
-        if (cloakedSubLevelId != null) {
-            CloakingManager.updateCore(cloakedSubLevelId, this);
+        } else if (cloakedSubLevelId != null) {
+            CloakingManager.scheduleSystemUpdate(cloakedSubLevelId);
         }
     }
 

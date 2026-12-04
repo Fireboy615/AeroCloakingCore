@@ -18,6 +18,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import org.joml.Vector3d;
 
@@ -990,6 +992,18 @@ public final class CloakingClient {
         return best;
     }
 
+    public static void invalidateHullForChunk(LevelChunk chunk) {
+        if (!chunk.getLevel().isClientSide() || HULL_ENVELOPES.isEmpty()) {
+            return;
+        }
+
+        SubLevel ship = Sable.HELPER.getContaining(chunk.getLevel(), chunk.getPos());
+        if (ship != null && HULL_ENVELOPES.remove(ship.getUniqueId()) != null) {
+            UUID groupId = visibilityKey(ship.getUniqueId());
+            BLOCK_DISTANCE_CACHE.keySet().removeIf(key -> key.groupId().equals(groupId));
+        }
+    }
+
     /**
      * Tests whether the world-space point lies inside the cached convex
      * envelope of this sublevel. The point is transformed into the same local
@@ -1084,45 +1098,28 @@ public final class CloakingClient {
         java.util.Arrays.fill(minimum, Double.POSITIVE_INFINITY);
         java.util.Arrays.fill(maximum, Double.NEGATIVE_INFINITY);
 
-        Level level = subLevel.getLevel();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        int occupied = 0;
-
-        for (int x = bounds.minX(); x <= bounds.maxX(); x++) {
-            for (int y = bounds.minY(); y <= bounds.maxY(); y++) {
-                for (int z = bounds.minZ(); z <= bounds.maxZ(); z++) {
-                    pos.set(x, y, z);
-                    if (level.getBlockState(pos).isAir()) {
-                        continue;
-                    }
-
-                    occupied++;
-                    for (int i = 0; i < directionCount; i++) {
-                        HullDirection direction = HULL_DIRECTIONS.get(i);
-
-                        double minDot = direction.dx() * (direction.dx() >= 0 ? x : x + 1.0)
-                                + direction.dy() * (direction.dy() >= 0 ? y : y + 1.0)
-                                + direction.dz() * (direction.dz() >= 0 ? z : z + 1.0);
-                        double maxDot = direction.dx() * (direction.dx() >= 0 ? x + 1.0 : x)
-                                + direction.dy() * (direction.dy() >= 0 ? y + 1.0 : y)
-                                + direction.dz() * (direction.dz() >= 0 ? z + 1.0 : z);
-
-                        if (minDot < minimum[i]) {
-                            minimum[i] = minDot;
-                        }
-                        if (maxDot > maximum[i]) {
-                            maximum[i] = maxDot;
-                        }
-                    }
+        HullEnvelope envelope = new HullEnvelope(bounds, minimum, maximum);
+        var plot = subLevel.getPlot();
+        for (var holder : plot.getLoadedChunks()) {
+            LevelChunk chunk = holder.getChunk();
+            // A full chunk refresh can replace a holder at the same position.
+            if (chunk == null || plot.getChunk(plot.toLocal(chunk.getPos())) != chunk) {
+                continue;
+            }
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection section = sections[i];
+                if (section != null && !section.hasOnlyAir()) {
+                    envelope.includeSection(
+                            section, chunk.getPos().getMinBlockX(),
+                            chunk.getSectionYFromSectionIndex(i) * 16,
+                            chunk.getPos().getMinBlockZ()
+                    );
                 }
             }
         }
-
-        if (occupied == 0) {
-            return null;
-        }
-
-        return new HullEnvelope(bounds, minimum, maximum);
+        // Every occupied block contributes to every support plane.
+        return minimum[0] == Double.POSITIVE_INFINITY ? null : envelope;
     }
 
     private static List<HullDirection> createHullDirections() {
@@ -1207,14 +1204,11 @@ public final class CloakingClient {
         for (int shell = 0; shell <= maxShell; shell++) {
             for (int dx = -shell; dx <= shell; dx++) {
                 for (int dy = -shell; dy <= shell; dy++) {
-                    for (int dz = -shell; dz <= shell; dz++) {
-                        if (shell > 0
-                                && Math.abs(dx) != shell
-                                && Math.abs(dy) != shell
-                                && Math.abs(dz) != shell) {
-                            continue;
-                        }
-
+                    // Rows on an X or Y face are full. Interior rows contain
+                    // just the endpoints on the two Z faces.
+                    boolean fullRow = Math.abs(dx) == shell || Math.abs(dy) == shell;
+                    int zStep = fullRow ? 1 : 2 * shell;
+                    for (int dz = -shell; dz <= shell; dz += zStep) {
                         int blockX = centerX + dx;
                         int blockY = centerY + dy;
                         int blockZ = centerZ + dz;
@@ -1636,7 +1630,6 @@ public final class CloakingClient {
                 )
         );
 
-        pruneOldEntityVisibilityStates(now);
         return visual;
     }
 
@@ -2143,25 +2136,11 @@ public final class CloakingClient {
         return effectiveStrength;
     }
 
-    private static void pruneOldEntityVisibilityStates(long now) {
-        if (ENTITY_VISIBILITY.size() < 256) {
-            return;
-        }
-
-        ENTITY_VISIBILITY.entrySet().removeIf(entry ->
-                now - entry.getValue().lastTouchedNanos
-                        > ENTITY_STATE_EXPIRY_NANOS
-        );
-        ENTITY_VISUAL_CACHE.keySet().removeIf(id ->
-                !ENTITY_VISIBILITY.containsKey(id)
-        );
-
-        if (BLOCK_DISTANCE_CACHE.size() >= 1024) {
-            BLOCK_DISTANCE_CACHE.entrySet().removeIf(entry ->
-                    now - entry.getValue().sampleTimeNanos()
-                            > ENTITY_STATE_EXPIRY_NANOS
-            );
-        }
+    public static void pruneExpiredCaches() {
+        long now = System.nanoTime();
+        ENTITY_VISIBILITY.values().removeIf(state -> now - state.lastTouchedNanos > ENTITY_STATE_EXPIRY_NANOS);
+        ENTITY_VISUAL_CACHE.values().removeIf(sample -> now - sample.sampleTimeNanos() > ENTITY_VISUAL_CACHE_NANOS);
+        BLOCK_DISTANCE_CACHE.values().removeIf(sample -> now - sample.sampleTimeNanos() > DISTANCE_CACHE_NANOS);
     }
 
     public static boolean shouldHideEntity(Entity entity) {
@@ -2210,6 +2189,41 @@ public final class CloakingClient {
             double[] minimum,
             double[] maximum
     ) {
+        private void includeSection(LevelChunkSection section, int baseX, int baseY, int baseZ) {
+            int minX = Math.max(0, bounds.minX() - baseX);
+            int maxX = Math.min(15, bounds.maxX() - baseX);
+            int minY = Math.max(0, bounds.minY() - baseY);
+            int maxY = Math.min(15, bounds.maxY() - baseY);
+            int minZ = Math.max(0, bounds.minZ() - baseZ);
+            int maxZ = Math.min(15, bounds.maxZ() - baseZ);
+            for (int y = minY; y <= maxY; y++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    for (int x = minX; x <= maxX; x++) {
+                        if (!section.getBlockState(x, y, z).isAir()) {
+                            includeBlock(baseX + x, baseY + y, baseZ + z);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void includeBlock(int x, int y, int z) {
+            for (int i = 0; i < HULL_DIRECTIONS.size(); i++) {
+                HullDirection direction = HULL_DIRECTIONS.get(i);
+                int dx = direction.dx();
+                int dy = direction.dy();
+                int dz = direction.dz();
+                double minDot = dx * (dx >= 0 ? x : x + 1.0)
+                        + dy * (dy >= 0 ? y : y + 1.0)
+                        + dz * (dz >= 0 ? z : z + 1.0);
+                double maxDot = dx * (dx >= 0 ? x + 1.0 : x)
+                        + dy * (dy >= 0 ? y + 1.0 : y)
+                        + dz * (dz >= 0 ? z + 1.0 : z);
+                minimum[i] = Math.min(minimum[i], minDot);
+                maximum[i] = Math.max(maximum[i], maxDot);
+            }
+        }
+
         private boolean contains(double x, double y, double z) {
             for (int i = 0; i < HULL_DIRECTIONS.size(); i++) {
                 HullDirection direction = HULL_DIRECTIONS.get(i);

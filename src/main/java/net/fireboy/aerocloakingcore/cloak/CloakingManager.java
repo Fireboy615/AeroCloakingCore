@@ -14,6 +14,7 @@ import net.minecraft.world.item.ItemStack;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 
 import java.util.ArrayList;
@@ -52,6 +53,9 @@ public final class CloakingManager {
 
     /** Resolves any member sublevel UUID back to its connected cloak group. */
     private static final Map<UUID, UUID> SUBLEVEL_TO_SYSTEM = new HashMap<>();
+
+    /** Systems with at least one ticking core, in first-ticked order. */
+    private static final Set<UUID> PENDING_SYSTEM_UPDATES = new LinkedHashSet<>();
 
     /** Latest once-per-second connectivity/block-count snapshot from each core. */
     private static final Map<CloakingCoreBlockEntity, CoreRegistration> REGISTRATIONS =
@@ -101,9 +105,31 @@ public final class CloakingManager {
             return;
         }
 
-        // Mechanical speed and overstress state can change every tick even when
-        // the connectivity/block-count snapshot has not changed.
-        recompute(system, true);
+        PENDING_SYSTEM_UPDATES.add(system.systemId);
+    }
+
+    public static void scheduleSystemUpdate(UUID subLevelId) {
+        UUID systemId = SUBLEVEL_TO_SYSTEM.get(subLevelId);
+        if (systemId != null) {
+            PENDING_SYSTEM_UPDATES.add(systemId);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onServerTickEnd(ServerTickEvent.Post event) {
+        if (PENDING_SYSTEM_UPDATES.isEmpty()) {
+            return;
+        }
+        // Read RPM and overstress after all of the group's kinetic ticks.
+        // Resolve IDs again because cores may have split or unloaded this tick.
+        List<UUID> updates = List.copyOf(PENDING_SYSTEM_UPDATES);
+        PENDING_SYSTEM_UPDATES.clear();
+        for (UUID id : updates) {
+            CloakSystem system = SYSTEMS.get(id);
+            if (system != null) {
+                recompute(system, true);
+            }
+        }
     }
 
     public static void setSystemSettings(
@@ -519,28 +545,16 @@ public final class CloakingManager {
         int blockCount = (int) Math.min(Integer.MAX_VALUE, blockCountLong);
 
         int totalPotentialCapacity = 0;
-        int totalOperationalCapacity = 0;
         int potentialContributingCoreCount = 0;
-        int operationalContributingCoreCount = 0;
-
-        double operationalRpmSum = 0.0;
         double potentialRpmSum = 0.0;
 
         for (CloakingCoreBlockEntity core : system.cores) {
             int potentialCapacity = core.getPotentialCloakCapacityBlocks();
-            int operationalCapacity = core.getOperationalCloakCapacityBlocks();
-
             totalPotentialCapacity += potentialCapacity;
-            totalOperationalCapacity += operationalCapacity;
 
             if (potentialCapacity > 0) {
                 potentialContributingCoreCount++;
                 potentialRpmSum += core.getTheoreticalRpm();
-            }
-
-            if (operationalCapacity > 0) {
-                operationalContributingCoreCount++;
-                operationalRpmSum += core.getCurrentRpm();
             }
         }
 
@@ -566,6 +580,20 @@ public final class CloakingManager {
                     assignedBlocks,
                     efficiencyFactor
             );
+        }
+
+        // Applying load can stall or restart a shared kinetic network. Sample
+        // actual RPM only after every core has updated its stress contribution.
+        int totalOperationalCapacity = 0;
+        int operationalContributingCoreCount = 0;
+        double operationalRpmSum = 0.0;
+        for (CloakingCoreBlockEntity core : system.cores) {
+            int operationalCapacity = core.getOperationalCloakCapacityBlocks();
+            totalOperationalCapacity += operationalCapacity;
+            if (operationalCapacity > 0) {
+                operationalContributingCoreCount++;
+                operationalRpmSum += core.getCurrentRpm();
+            }
         }
 
         boolean capacitySatisfied = blockCount > 0
@@ -864,6 +892,7 @@ public final class CloakingManager {
     public static void clear() {
         boolean hadSystems = !SYSTEMS.isEmpty();
         SYSTEMS.clear();
+        PENDING_SYSTEM_UPDATES.clear();
         SUBLEVEL_TO_SYSTEM.clear();
         REGISTRATIONS.clear();
         SETTINGS_REVISIONS.clear();
