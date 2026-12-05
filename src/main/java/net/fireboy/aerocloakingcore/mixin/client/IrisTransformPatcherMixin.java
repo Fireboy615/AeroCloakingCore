@@ -45,11 +45,10 @@ public abstract class IrisTransformPatcherMixin {
                         + "\nuniform float AeroCloakStrength;\n"
                         + source.substring(main.start(), main.end())
                         + """
-                        if (AeroCloakStrength > 0.0 && fract(52.9829189 * fract(
-                                dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) < AeroCloakStrength) {
+                        if (AeroCloakStrength > 0.0 && %s < AeroCloakStrength) {
                             discard;
                         }
-                        """
+                        """.formatted(IrisNativeAlphaTerrain.FRAGMENT_NOISE)
                         + source.substring(main.end()));
                 callback.setReturnValue(patched);
                 IrisCloakCompat.onFragmentPatched();

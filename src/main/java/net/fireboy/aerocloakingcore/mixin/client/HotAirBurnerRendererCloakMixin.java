@@ -1,5 +1,6 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
+import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.PoseStack;
 
@@ -12,6 +13,7 @@ import dev.ryanhcode.sable.sublevel.SubLevel;
 
 import net.fireboy.aerocloakingcore.client.AlphaSubLevelRenderQueue;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisSurfaceAlphaBuffers;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
 
 import net.minecraft.client.Minecraft;
@@ -38,6 +40,12 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = HotAirBurnerRenderer.class, remap = false)
 public abstract class HotAirBurnerRendererCloakMixin {
+
+    @WrapWithCondition(method = "renderSafe", at = @At(value = "INVOKE", target =
+            "Ldev/eriksonn/aeronautics/content/blocks/hot_air/hot_air_burner/HotAirBurnerRenderer;renderFlame(Lcom/mojang/blaze3d/vertex/PoseStack;)V"), remap = false)
+    private boolean aerocloakingcore$deferDirectFlame(PoseStack poseStack) {
+        return !IrisSurfaceAlphaBuffers.isCapturing();
+    }
 
     @Unique
     private boolean aerocloakingcore$burnerChangedBlend;
@@ -95,6 +103,9 @@ public abstract class HotAirBurnerRendererCloakMixin {
             int packedOverlay,
             CallbackInfo ci
     ) {
+        if (IrisSurfaceAlphaBuffers.isCapturing()) {
+            return;
+        }
         SubLevel containing = Sable.HELPER.getContaining(blockEntity);
 
         if (!(containing instanceof ClientSubLevel clientSubLevel)) {
@@ -143,6 +154,9 @@ public abstract class HotAirBurnerRendererCloakMixin {
             int packedOverlay,
             CallbackInfo ci
     ) {
+        if (IrisSurfaceAlphaBuffers.isCapturing()) {
+            return;
+        }
         aerocloakingcore$burnerChangedBlend = false;
         aerocloakingcore$burnerChangedDepthFunc = false;
 
@@ -168,7 +182,7 @@ public abstract class HotAirBurnerRendererCloakMixin {
             }
         }
 
-        if (ditherStrength > 0.0001F) {
+        if (ditherStrength > 0.0001F || alphaMultiplier < 0.9999F) {
             /*
              * The DITHER burner is replayed late. Force the flame back onto
              * Minecraft's main target and use the ordinary world depth test.
@@ -273,6 +287,9 @@ public abstract class HotAirBurnerRendererCloakMixin {
             int packedOverlay,
             CallbackInfo ci
     ) {
+        if (IrisSurfaceAlphaBuffers.isCapturing()) {
+            return;
+        }
         /* Prevent one burner from leaking dither state into the next. */
         int currentProgram = GL11C.glGetInteger(GL20C.GL_CURRENT_PROGRAM);
         if (aerocloakingcore$burnerDitherUniform >= 0

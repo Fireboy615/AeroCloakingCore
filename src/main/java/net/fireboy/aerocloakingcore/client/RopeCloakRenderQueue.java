@@ -26,6 +26,7 @@ import net.createmod.catnip.render.CachedBuffers;
 import net.createmod.catnip.render.SuperByteBuffer;
 
 import net.fireboy.aerocloakingcore.cloak.RopeCloakBehavior;
+import net.fireboy.aerocloakingcore.mixin.client.RopeStrandHolderAccessor;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
 
 import net.minecraft.client.Minecraft;
@@ -243,7 +244,14 @@ public final class RopeCloakRenderQueue {
         // the entity mask. The identity set makes this call idempotent.
         queueEntityOcclusionDepth(blockEntity, ropeHolder, partialTick);
 
+        if (IrisCloakCompat.canQueueAlpha() && endpoints.usesSurfaceAlpha()) {
+            IrisCloakCompat.captureAttachmentView();
+            renderRope(blockEntity, ropeHolder, partialTick, poseStack, endpoints, true);
+            return true;
+        }
+
         if (endpoints.requiresLateAlphaPass()) {
+            IrisCloakCompat.captureAttachmentView();
             ALPHA_QUEUE.add(new DeferredRope(
                     blockEntity,
                     ropeHolder,
@@ -554,7 +562,7 @@ public final class RopeCloakRenderQueue {
             float partialTick,
             PoseStack poseStack,
             EndpointState endpoints,
-            boolean depthOnly
+            boolean captureSurface
     ) {
         Level level = blockEntity.getLevel();
         ClientRopeStrand strand = ropeHolder.getClientStrand();
@@ -641,7 +649,7 @@ public final class RopeCloakRenderQueue {
                 SegmentVisual segmentVisual = endpoints.visualAt(segmentT);
                 float segmentStrength = segmentVisual.logicalStrength();
 
-                if (!depthOnly && segmentStrength >= 0.999F) {
+                if (segmentStrength >= 0.999F) {
                     continue;
                 }
 
@@ -674,6 +682,14 @@ public final class RopeCloakRenderQueue {
                             Mth.floor(globalRenderPos.z())
                     );
                     int worldLight = LevelRenderer.getLightColor(level, lightPos);
+                    boolean hasKnot = i > 1;
+                    if (captureSurface) {
+                        IrisSurfaceAlphaBuffers.capture(segmentStrength, segmentVisual.ditherStrength(),
+                                segmentVisual.alphaMultiplier(), buffers -> emitSegment(
+                                        buffers.getBuffer(RenderType.solid()), poseStack, middle, knot,
+                                        appearance, worldLight, hasKnot, length));
+                        continue;
+                    }
 
                     BufferSlot slot = acquireBuffer();
                     EntityCloakRenderState.beginComposite(
@@ -682,23 +698,8 @@ public final class RopeCloakRenderQueue {
                             segmentVisual.alphaMultiplier()
                     );
                     try {
-                        VertexConsumer vb = slot.source.getBuffer(RenderType.solid());
-
-                        if (i > 1) {
-                            SuperByteBuffer litKnot = knot.light(worldLight);
-                            if (appearance.dyed()) {
-                                litKnot = litKnot.color(appearance.tint());
-                            }
-                            litKnot.renderInto(poseStack, vb);
-                        }
-
-                        poseStack.translate(0.0, 0.5, 0.0);
-                        poseStack.scale(1.0F, (float) length, 1.0F);
-                        SuperByteBuffer litMiddle = middle.light(worldLight);
-                        if (appearance.dyed()) {
-                            litMiddle = litMiddle.color(appearance.tint());
-                        }
-                        litMiddle.renderInto(poseStack, vb);
+                        emitSegment(slot.source.getBuffer(RenderType.solid()), poseStack, middle, knot,
+                                appearance, worldLight, hasKnot, length);
                     } finally {
                         try {
                             // Submit this segment once under its own gradient
@@ -720,6 +721,27 @@ public final class RopeCloakRenderQueue {
                 profiler.pop();
             }
         }
+    }
+
+    private static void emitSegment(VertexConsumer vertices, PoseStack poseStack,
+                                    SuperByteBuffer middle, SuperByteBuffer knot,
+                                    DyeableRopeCloakCompat.RopeAppearance appearance,
+                                    int light, boolean hasKnot, double length) {
+        if (hasKnot) {
+            SuperByteBuffer litKnot = knot.light(light);
+            if (appearance.dyed()) {
+                litKnot = litKnot.color(appearance.tint());
+            }
+            litKnot.renderInto(poseStack, vertices);
+        }
+
+        poseStack.translate(0.0, 0.5, 0.0);
+        poseStack.scale(1.0F, (float) length, 1.0F);
+        SuperByteBuffer litMiddle = middle.light(light);
+        if (appearance.dyed()) {
+            litMiddle = litMiddle.color(appearance.tint());
+        }
+        litMiddle.renderInto(poseStack, vertices);
     }
 
     private static EndpointState resolveEndpointState(
@@ -753,26 +775,15 @@ public final class RopeCloakRenderQueue {
          * world<->sublevel and sublevel<->sublevel ropes.
          *
          * The owner itself is unambiguous, so anchor one rendered endpoint to
-         * the owner's real holder.  Then locate the holder at the other physical
+         * the owner’s real holder.  Then locate the holder at the other physical
          * endpoint in the root world and nearby client sublevels.  This lets
          * both world<->sublevel gradients and sublevel<->sublevel inheritance
          * coexist without special-casing one at the expense of the other.
          */
-        ResolvedAttachment ownerAttachment = resolveOwnerAttachment(
-                owner,
-                ownerHolder
-        );
-
-        boolean ownerIsFirst = true;
-        if (ownerAttachment.hasWorldPosition()) {
-            double firstError = firstRenderedPoint.distance(
-                    ownerAttachment.worldPosition()
-            );
-            double lastError = lastRenderedPoint.distance(
-                    ownerAttachment.worldPosition()
-            );
-            ownerIsFirst = firstError <= lastError;
-        }
+        SubLevel containing = Sable.HELPER.getContaining(owner);
+        ClientSubLevel ownerShip = containing instanceof ClientSubLevel client && !client.isRemoved() ? client : null;
+        Vector3d ownerPoint = toRootWorld(ownerShip, ownerHolder.getAttachmentPoint());
+        boolean ownerIsFirst = firstRenderedPoint.distanceSquared(ownerPoint) <= lastRenderedPoint.distanceSquared(ownerPoint);
 
         Vector3dc remoteRenderedPoint = ownerIsFirst
                 ? lastRenderedPoint
@@ -790,7 +801,7 @@ public final class RopeCloakRenderQueue {
             profiler.push("aero_rope_endpoint_full_search");
             try {
                 remoteCandidate = findPhysicalRopeHolderEndpoint(
-                        rootLevel, owner, remoteRenderedPoint
+                        rootLevel, owner, remoteRenderedPoint, strand.getUuid()
                 );
             } finally {
                 profiler.pop();
@@ -812,41 +823,13 @@ public final class RopeCloakRenderQueue {
             }
         }
 
-        ResolvedAttachment remoteAttachment = remoteCandidate != null
-                ? new ResolvedAttachment(
-                        EndpointVisual.of(remoteCandidate.subLevel()),
-                        remoteCandidate.worldPosition(),
-                        true,
-                        remoteCandidate.subLevel() != null,
-                        remoteCandidate.subLevel()
-                )
-                : null;
-
-        if (remoteAttachment == null) {
-            ClientSubLevel fallback = findEndpointSubLevel(
-                    rootLevel,
-                    remoteRenderedPoint
-            );
-            remoteAttachment = new ResolvedAttachment(
-                    EndpointVisual.of(fallback),
-                    new Vector3d(remoteRenderedPoint),
-                    true,
-                    fallback != null,
-                    fallback
-            );
-        }
-
-        ResolvedAttachment firstResolved = ownerIsFirst
-                ? ownerAttachment
-                : remoteAttachment;
-        ResolvedAttachment lastResolved = ownerIsFirst
-                ? remoteAttachment
-                : ownerAttachment;
-
-        EndpointVisual firstVisual = firstResolved.visual();
-        EndpointVisual lastVisual = lastResolved.visual();
-        boolean firstIsSublevel = firstResolved.sublevelEndpoint();
-        boolean lastIsSublevel = lastResolved.sublevelEndpoint();
+        ClientSubLevel remoteShip = remoteCandidate == null ? null : remoteCandidate.subLevel();
+        ClientSubLevel firstShip = ownerIsFirst ? ownerShip : remoteShip;
+        ClientSubLevel lastShip = ownerIsFirst ? remoteShip : ownerShip;
+        EndpointVisual firstVisual = EndpointVisual.of(firstShip);
+        EndpointVisual lastVisual = EndpointVisual.of(lastShip);
+        boolean firstIsSublevel = firstShip != null;
+        boolean lastIsSublevel = lastShip != null;
 
         /*
          * World has no cloak technique of its own.  For a world<->sublevel
@@ -880,32 +863,6 @@ public final class RopeCloakRenderQueue {
                 firstVisual.mode(),
                 lastVisual.mode(),
                 CloakingClient.getRopeCloakBehavior()
-        );
-    }
-
-    private static ResolvedAttachment resolveOwnerAttachment(
-            SmartBlockEntity owner,
-            RopeStrandHolderBehavior holder
-    ) {
-        SubLevel containing = Sable.HELPER.getContaining(owner);
-        ClientSubLevel subLevel = containing instanceof ClientSubLevel client
-                && !client.isRemoved()
-                ? client
-                : null;
-
-        net.minecraft.world.phys.Vec3 localAttachment = holder.getAttachmentPoint();
-        Vector3d worldPosition = toRootWorld(
-                owner.getLevel(),
-                subLevel,
-                localAttachment
-        );
-
-        return new ResolvedAttachment(
-                EndpointVisual.of(subLevel),
-                worldPosition,
-                true,
-                subLevel != null,
-                subLevel
         );
     }
 
@@ -944,19 +901,12 @@ public final class RopeCloakRenderQueue {
         RopeStrandHolderBehavior holder = remote.getBehaviour(
                 RopeStrandHolderBehavior.TYPE
         );
-        if (holder == null || !holder.isAttached()) {
-            return null;
-        }
-
-        // Owning holders expose an actual client strand. The non-owning end
-        // often does not, so only reject a *known* conflicting strand here.
-        ClientRopeStrand attached = holder.getClientStrand();
-        if (attached != null && !strand.getUuid().equals(attached.getUuid())) {
+        if (!matchesStrand(holder, strand.getUuid())) {
             return null;
         }
 
         Vector3d worldAttachment = toRootWorld(
-                level, subLevel, holder.getAttachmentPoint()
+                subLevel, holder.getAttachmentPoint()
         );
         double distanceSquared = worldAttachment.distanceSquared(renderedEndpoint);
         if (distanceSquared > 25.0) {
@@ -966,24 +916,25 @@ public final class RopeCloakRenderQueue {
         }
 
         cached.lastUsedFrame = ropeRenderFrame;
-        return new HolderCandidate(remote, subLevel, worldAttachment, distanceSquared);
+        return new HolderCandidate(remote, subLevel, distanceSquared);
     }
 
     /**
-     * Finds the actual rope-holder block entity nearest a rendered endpoint.
-     * This is intentionally based on real client block entities rather than
-     * Simulated's lossy client attachment BlockPos values.
+     * Finds the matching strand's holder near its rendered endpoint.
+     * The strand UUID distinguishes neighboring ropes on separate ships.
      */
     private static HolderCandidate findPhysicalRopeHolderEndpoint(
             Level rootLevel,
             SmartBlockEntity owner,
-            Vector3dc renderedEndpoint
+            Vector3dc renderedEndpoint,
+            UUID strandId
     ) {
         HolderCandidate best = findHolderInLevel(
                 rootLevel,
                 null,
                 owner,
-                renderedEndpoint
+                renderedEndpoint,
+                strandId
         );
 
         AABB query = new AABB(
@@ -1008,7 +959,8 @@ public final class RopeCloakRenderQueue {
                     clientSubLevel.getLevel(),
                     clientSubLevel,
                     owner,
-                    renderedEndpoint
+                    renderedEndpoint,
+                    strandId
             );
 
             if (sublevelCandidate != null
@@ -1025,7 +977,8 @@ public final class RopeCloakRenderQueue {
             Level candidateLevel,
             ClientSubLevel candidateSubLevel,
             SmartBlockEntity owner,
-            Vector3dc renderedEndpoint
+            Vector3dc renderedEndpoint,
+            UUID strandId
     ) {
         Vector3d localEndpoint = new Vector3d(renderedEndpoint);
         if (candidateSubLevel != null) {
@@ -1064,14 +1017,13 @@ public final class RopeCloakRenderQueue {
                             RopeStrandHolderBehavior.TYPE
                     );
 
-                    if (holder == null || !holder.isAttached()) {
+                    if (!matchesStrand(holder, strandId)) {
                         continue;
                     }
 
                     net.minecraft.world.phys.Vec3 localAttachment =
                             holder.getAttachmentPoint();
                     Vector3d worldAttachment = toRootWorld(
-                            candidateLevel,
                             candidateSubLevel,
                             localAttachment
                     );
@@ -1084,7 +1036,6 @@ public final class RopeCloakRenderQueue {
                         best = new HolderCandidate(
                                 smart,
                                 candidateSubLevel,
-                                worldAttachment,
                                 distanceSquared
                         );
                     }
@@ -1096,78 +1047,15 @@ public final class RopeCloakRenderQueue {
     }
 
     private static Vector3d toRootWorld(
-            Level level,
             ClientSubLevel subLevel,
-            net.minecraft.world.phys.Vec3 localPosition
+            Vec3 localPosition
     ) {
-        if (subLevel == null) {
-            return new Vector3d(
-                    localPosition.x,
-                    localPosition.y,
-                    localPosition.z
-            );
-        }
-
-        net.minecraft.world.phys.Vec3 projected =
-                Sable.HELPER.projectOutOfSubLevel(level, localPosition);
-
-        if (projected == null) {
-            return new Vector3d(
-                    localPosition.x,
-                    localPosition.y,
-                    localPosition.z
-            );
-        }
-
+        Vec3 projected = subLevel == null ? localPosition : subLevel.renderPose().transformPosition(localPosition);
         return new Vector3d(projected.x, projected.y, projected.z);
     }
 
-    private static ClientSubLevel findEndpointSubLevel(
-            Level level,
-            Vector3dc position
-    ) {
-        AABB query = new AABB(
-                position.x() - ENDPOINT_QUERY_RADIUS,
-                position.y() - ENDPOINT_QUERY_RADIUS,
-                position.z() - ENDPOINT_QUERY_RADIUS,
-                position.x() + ENDPOINT_QUERY_RADIUS,
-                position.y() + ENDPOINT_QUERY_RADIUS,
-                position.z() + ENDPOINT_QUERY_RADIUS
-        );
-
-        ClientSubLevel best = null;
-        double bestDistanceSquared = Double.POSITIVE_INFINITY;
-
-        for (SubLevel subLevel : Sable.HELPER.getAllIntersecting(
-                level,
-                new BoundingBox3d(query)
-        )) {
-            if (!(subLevel instanceof ClientSubLevel clientSubLevel)
-                    || clientSubLevel.isRemoved()) {
-                continue;
-            }
-
-            Vector3d local = new Vector3d(position);
-            clientSubLevel.renderPose().transformPositionInverse(local);
-
-            // Prefer the sublevel whose local-space endpoint is nearest to a
-            // real rope holder.  If none can be found, use bounds proximity as
-            // a last-resort classification only.
-            HolderCandidate holder = findHolderInLevel(
-                    clientSubLevel.getLevel(),
-                    clientSubLevel,
-                    null,
-                    position
-            );
-            if (holder != null && holder.distanceSquared() < bestDistanceSquared) {
-                best = clientSubLevel;
-                bestDistanceSquared = holder.distanceSquared();
-            } else if (best == null) {
-                best = clientSubLevel;
-            }
-        }
-
-        return best;
+    private static boolean matchesStrand(RopeStrandHolderBehavior holder, UUID strandId) {
+        return holder != null && strandId.equals(((RopeStrandHolderAccessor) holder).aerocloakingcore$attachedRopeId());
     }
 
     private static ObjectArrayList<RopeRenderPoint> renderPointsFor(
@@ -1315,7 +1203,6 @@ public final class RopeCloakRenderQueue {
     private record HolderCandidate(
             SmartBlockEntity holder,
             ClientSubLevel subLevel,
-            Vector3d worldPosition,
             double distanceSquared
     ) {
     }
@@ -1347,15 +1234,6 @@ public final class RopeCloakRenderQueue {
             this.scanFrame = scanFrame;
             this.lastUsedFrame = scanFrame;
         }
-    }
-
-    private record ResolvedAttachment(
-            EndpointVisual visual,
-            Vector3d worldPosition,
-            boolean hasWorldPosition,
-            boolean sublevelEndpoint,
-            ClientSubLevel subLevel
-    ) {
     }
 
     private record EndpointVisual(
@@ -1398,6 +1276,12 @@ public final class RopeCloakRenderQueue {
             // If either endpoint is alpha, at least part of the gradient can
             // have alpha blending and therefore belongs in the late pass.
             return startMode.isAlpha() || endMode.isAlpha();
+        }
+
+        boolean usesSurfaceAlpha() {
+            return behavior == RopeCloakBehavior.INHERIT_STRONGEST
+                    ? strongestVisual().mode().usesSurfaceDepthPrepass()
+                    : startMode.usesSurfaceDepthPrepass() || endMode.usesSurfaceDepthPrepass();
         }
 
         SegmentVisual visualAt(double progress) {

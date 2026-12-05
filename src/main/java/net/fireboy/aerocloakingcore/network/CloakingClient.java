@@ -458,12 +458,14 @@ public final class CloakingClient {
 
     public static CloakRenderMode getRenderMode(UUID subLevelId) {
         return IrisCloakCompat.isActive() && !IrisCloakCompat.isReplayingAlpha()
-                ? CloakRenderMode.DITHER : getConfiguredRenderMode(subLevelId);
+                ? CloakRenderMode.DITHER
+                : IrisCloakCompat.applyClassicAlphaOverride(getConfiguredRenderMode(subLevelId));
     }
 
     public static CloakRenderMode getWorldAlphaRenderMode(ClientSubLevel subLevel) {
         return !IrisCloakCompat.isActive() || IrisCloakCompat.canQueueAlpha()
-                ? getConfiguredRenderMode(subLevel.getUniqueId()) : CloakRenderMode.DITHER;
+                ? IrisCloakCompat.applyClassicAlphaOverride(getConfiguredRenderMode(subLevel.getUniqueId()))
+                : CloakRenderMode.DITHER;
     }
 
     public static CloakRenderMode getConfiguredRenderMode(UUID subLevelId) {

@@ -13,6 +13,7 @@ import dev.simulated_team.simulated.content.blocks.rope.RopeStrandHolderBehavior
 
 import net.fireboy.aerocloakingcore.client.BlockEntityCloakRenderQueue;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 import net.fireboy.aerocloakingcore.client.RopeCloakRenderQueue;
 import net.fireboy.aerocloakingcore.client.TransmissionLinkageCloakCompat;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
@@ -101,8 +102,11 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
 
         float cloakStrength =
                 CloakingClient.getViewerCloakStrength(clientSubLevel);
+        CloakRenderMode renderMode = CloakingClient.getWorldAlphaRenderMode(clientSubLevel);
+        float visibleThreshold = renderMode.usesSurfaceDepthPrepass() && IrisCloakCompat.canQueueAlpha()
+                ? 0.0001F : 0.001F;
 
-        if (cloakStrength <= 0.001F) {
+        if (cloakStrength <= visibleThreshold) {
             original.call(
                     renderer,
                     blockEntity,
@@ -123,9 +127,6 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
             return;
         }
 
-        CloakRenderMode renderMode =
-                CloakingClient.getWorldAlphaRenderMode(clientSubLevel);
-
         if (renderMode.isAlpha()) {
             /*
              * Alpha BERs must be replayed after water/clouds/translucent world
@@ -133,6 +134,8 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
              */
             BlockEntityCloakRenderQueue.enqueueAlpha(
                     renderer,
+                    (entity, tick, pose, buffers, light, overlay) ->
+                            original.call(renderer, entity, tick, pose, buffers, light, overlay),
                     blockEntity,
                     partialTick,
                     poseStack,

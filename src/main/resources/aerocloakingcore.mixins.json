@@ -35,6 +35,7 @@
     "client.RenderTypeEntityCloakMixin",
     "client.VertexBufferEntityDitherMixin",
     "client.RopeStrandRendererCloakMixin",
+    "client.RopeStrandHolderAccessor",
     "client.LevelRendererRopeCloakMixin",
     "client.ClientBalloonEffectRendererAccessor",
     "client.HeatedCulledRenderRegionCloakMixin",

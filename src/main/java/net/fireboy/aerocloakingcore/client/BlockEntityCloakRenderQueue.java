@@ -3,6 +3,7 @@ package net.fireboy.aerocloakingcore.client;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 
 import dev.eriksonn.aeronautics.content.blocks.hot_air.hot_air_burner.HotAirBurnerBlockEntity;
 import dev.simulated_team.simulated.content.blocks.rope.rope_connector.RopeConnectorBlockEntity;
@@ -39,7 +40,7 @@ public final class BlockEntityCloakRenderQueue {
 
     private static final List<DeferredRender> QUEUE = new ArrayList<>();
     private static final List<DeferredRender> IRIS_ALPHA_QUEUE = new ArrayList<>();
-    private static final List<DeferredRender> IRIS_SURFACE_QUEUE = new ArrayList<>();
+    private static final List<DeferredRender> IRIS_DIRECT_EFFECTS = new ArrayList<>();
     private static final List<DeferredLinkage> LINKAGE_QUEUE = new ArrayList<>();
 
     /**
@@ -72,7 +73,8 @@ public final class BlockEntityCloakRenderQueue {
     public static void beginFrame() {
         QUEUE.clear();
         IRIS_ALPHA_QUEUE.clear();
-        IRIS_SURFACE_QUEUE.clear();
+        IRIS_DIRECT_EFFECTS.clear();
+        IrisSurfaceAlphaBuffers.clear();
         LINKAGE_QUEUE.clear();
     }
 
@@ -130,6 +132,7 @@ public final class BlockEntityCloakRenderQueue {
 
     public static <T extends BlockEntity> void enqueueAlpha(
             BlockEntityRenderer<T> renderer,
+            BlockEntityRenderer<T> originalRender,
             T blockEntity,
             float partialTick,
             PoseStack poseStack,
@@ -140,7 +143,25 @@ public final class BlockEntityCloakRenderQueue {
     ) {
         List<DeferredRender> queue = QUEUE;
         if (IrisCloakCompat.hasLateAlphaPass()) {
-            queue = renderMode.usesSurfaceDepthPrepass() ? IRIS_SURFACE_QUEUE : IRIS_ALPHA_QUEUE;
+            IrisCloakCompat.captureAttachmentView();
+            if (renderMode.usesSurfaceDepthPrepass()) {
+                var previousShader = RenderSystem.getShader();
+                try {
+                    IrisSurfaceAlphaBuffers.capture(cloakStrength, 0.0F, 1.0F - cloakStrength,
+                            buffers -> originalRender.render(blockEntity, partialTick, poseStack,
+                                    buffers, packedLight, packedOverlay));
+                } finally {
+                    RenderSystem.setShader(() -> previousShader);
+                }
+                // Aeronautics submits a separate procedural flame directly to
+                // Veil. Replay only that effect once the main target is ready.
+                if (!(blockEntity instanceof HotAirBurnerBlockEntity)) {
+                    return;
+                }
+                queue = IRIS_DIRECT_EFFECTS;
+            } else {
+                queue = IRIS_ALPHA_QUEUE;
+            }
         }
         queue.add(
                 new DeferredRender(
@@ -165,6 +186,7 @@ public final class BlockEntityCloakRenderQueue {
             int packedOverlay,
             TransmissionLinkageCloakCompat.Gradient gradient
     ) {
+        IrisCloakCompat.captureAttachmentView();
         LINKAGE_QUEUE.add(new DeferredLinkage(
                 castRenderer(renderer), blockEntity, partialTick,
                 copyPoseStack(poseStack), packedLight, packedOverlay, gradient
@@ -172,7 +194,8 @@ public final class BlockEntityCloakRenderQueue {
     }
 
     static boolean hasIrisAlphaQueued() {
-        return !IRIS_ALPHA_QUEUE.isEmpty() || !IRIS_SURFACE_QUEUE.isEmpty() || !LINKAGE_QUEUE.isEmpty();
+        return !IRIS_ALPHA_QUEUE.isEmpty() || !IRIS_DIRECT_EFFECTS.isEmpty()
+                || !LINKAGE_QUEUE.isEmpty() || IrisSurfaceAlphaBuffers.hasDraws();
     }
 
     public static void renderQueued() {
@@ -184,7 +207,17 @@ public final class BlockEntityCloakRenderQueue {
     }
 
     static void renderIrisSurfaceQueued() {
-        renderQueued(IRIS_SURFACE_QUEUE, true);
+        IrisSurfaceAlphaBuffers.renderLate();
+        try {
+            for (DeferredRender effect : IRIS_DIRECT_EFFECTS) {
+                Minecraft.getInstance().getMainRenderTarget().bindWrite(false);
+                effect.renderer().render(effect.blockEntity(), effect.partialTick(), effect.poseStack(),
+                        layer -> DiscardedVertex.INSTANCE, effect.packedLight(), effect.packedOverlay());
+            }
+        } finally {
+            IRIS_DIRECT_EFFECTS.clear();
+        }
+        renderQueued(IRIS_DIRECT_EFFECTS, true);
     }
 
     private static void renderQueued(List<DeferredRender> queue, boolean drawLinkages) {
@@ -491,6 +524,17 @@ public final class BlockEntityCloakRenderQueue {
 
         private final MultiBufferSource.BufferSource source =
                 MultiBufferSource.immediate(backing);
+    }
+
+    private enum DiscardedVertex implements VertexConsumer {
+        INSTANCE;
+
+        @Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+        @Override public VertexConsumer setUv(float u, float v) { return this; }
+        @Override public VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
     }
 
     private record DeferredRender(

@@ -1,14 +1,21 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
+import com.mojang.blaze3d.platform.GlStateManager;
 import com.mojang.blaze3d.vertex.VertexBuffer;
 
 import net.fireboy.aerocloakingcore.client.EntityCloakRenderState;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ShaderInstance;
 
 import org.joml.Matrix4f;
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL20C;
+import org.lwjgl.opengl.GL30C;
+import org.lwjgl.system.MemoryStack;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
@@ -28,6 +35,37 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(VertexBuffer.class)
 public abstract class VertexBufferEntityDitherMixin {
+
+    @WrapOperation(method = "_drawWithShader", at = @At(value = "INVOKE",
+            target = "Lcom/mojang/blaze3d/vertex/VertexBuffer;draw()V"))
+    private void aerocloakingcore$keepSurfaceEffectOnMainTarget(VertexBuffer buffer, Operation<Void> original) {
+        if (!IrisCloakCompat.isReplayingSurfaceAttachments()) {
+            original.call(buffer);
+            return;
+        }
+
+        var main = Minecraft.getInstance().getMainRenderTarget();
+        int framebuffer = GL11C.glGetInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
+        if (framebuffer == main.frameBufferId) {
+            original.call(buffer);
+            return;
+        }
+
+        // A custom ShaderInstance can rebind its world target in apply().
+        // At this point Iris has already composited that target for the frame.
+        try (var stack = MemoryStack.stackPush()) {
+            var viewport = stack.mallocInt(4);
+            GL11C.glGetIntegerv(GL11C.GL_VIEWPORT, viewport);
+            GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, main.frameBufferId);
+            GlStateManager._viewport(0, 0, main.viewWidth, main.viewHeight);
+            try {
+                original.call(buffer);
+            } finally {
+                GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, framebuffer);
+                GlStateManager._viewport(viewport.get(0), viewport.get(1), viewport.get(2), viewport.get(3));
+            }
+        }
+    }
 
     @Unique
     private int aerocloakingcore$entityDitherUniformLocation = -1;

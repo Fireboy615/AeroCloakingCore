@@ -164,6 +164,14 @@ public abstract class VanillaChunkedSubLevelRenderDataMixin {
         float cloakStrength = CloakingClient.getViewerCloakStrength(subLevel);
         CloakRenderMode renderMode = CloakingClient.getWorldAlphaRenderMode(subLevel);
 
+        if (renderMode.usesSurfaceDepthPrepass() && aerocloakingcore$cloakUniformLocation >= 0) {
+            float threshold = IrisNativeAlphaTerrain.opaqueThreshold(layer, cloakStrength);
+            if (threshold > 0.0F) {
+                GL20C.glUniform1f(aerocloakingcore$cloakUniformLocation, threshold);
+                return;
+            }
+        }
+
         if (renderMode == CloakRenderMode.DITHER) {
             if (aerocloakingcore$cloakUniformLocation >= 0) {
                 GL20C.glUniform1f(aerocloakingcore$cloakUniformLocation, cloakStrength);
