@@ -3,10 +3,16 @@
   "minVersion": "0.8",
   "package": "net.fireboy.aerocloakingcore.mixin",
   "compatibilityLevel": "JAVA_21",
+  "injectors": {
+    "dynamicSelectors": ["net.fireboy.aerocloakingcore.client.mixin.SableDebugBoundsSelector"]
+  },
   "mixins": [
     "compat.BlazeBurnerSubLevelCollisionMixin"
   ],
   "client": [
+    "client.LevelChunkHullMixin",
+    "client.IrisTransformPatcherMixin",
+    "client.IrisWorldCompositeMixin",
     "client.VanillaSubLevelRenderDispatcherMixin",
     "client.FancySubLevelRenderDispatcherMixin",
     "client.VanillaChunkedSubLevelRenderDataMixin",
@@ -18,6 +24,7 @@
     "client.FlywheelIndirectCullingGroupAlphaMixin",
     "client.FlywheelVisualizationManagerAccessor",
     "client.LevelRendererAlphaSubLevelMixin",
+    "client.LevelRendererSubLevelDebugBoundsMixin",
     "client.FlywheelLevelRendererAlphaMixin",
     "client.LevelRendererAlphaBlockEntityMixin",
     "client.LevelRendererAlphaEntityMixin",
@@ -28,6 +35,7 @@
     "client.RenderTypeEntityCloakMixin",
     "client.VertexBufferEntityDitherMixin",
     "client.RopeStrandRendererCloakMixin",
+    "client.RopeStrandHolderAccessor",
     "client.LevelRendererRopeCloakMixin",
     "client.ClientBalloonEffectRendererAccessor",
     "client.HeatedCulledRenderRegionCloakMixin",

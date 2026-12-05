@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 
 import net.fireboy.aerocloakingcore.client.AeroCloakingCoreClient;
 import net.fireboy.aerocloakingcore.client.AlphaSubLevelRenderQueue;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
 
 import net.minecraft.client.Camera;
@@ -66,6 +67,9 @@ public abstract class LevelRendererAlphaSubLevelMixin {
             Matrix4f projectionMatrix,
             CallbackInfo ci
     ) {
+        if (IrisCloakCompat.hasLateAlphaPass()) {
+            return;
+        }
         try {
             if (!AlphaSubLevelRenderQueue.isEmpty()) {
                 AlphaSubLevelRenderQueue.renderQueued();

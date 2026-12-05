@@ -5,6 +5,7 @@ import org.slf4j.Logger;
 
 import net.fireboy.aerocloakingcore.block.ModBlocks;
 import net.fireboy.aerocloakingcore.block.entity.ModBlockEntities;
+import net.fireboy.aerocloakingcore.client.AeroCloakingCoreClientConfig;
 import net.fireboy.aerocloakingcore.server.config.AeroCloakingCoreServerConfig;
 import net.fireboy.aerocloakingcore.item.ModItems;
 import net.fireboy.aerocloakingcore.menu.ModMenus;
@@ -16,6 +17,7 @@ import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.config.ModConfig;
 import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
+import net.neoforged.fml.loading.FMLEnvironment;
 
 /**
  * Main entry point for Aero Cloaking Core.
@@ -46,6 +48,9 @@ public class AeroCloakingCore {
                 ModConfig.Type.SERVER,
                 AeroCloakingCoreServerConfig.SPEC
         );
+        if (FMLEnvironment.dist.isClient()) {
+            modContainer.registerConfig(ModConfig.Type.CLIENT, AeroCloakingCoreClientConfig.SPEC);
+        }
 
         LOGGER.info("Loading Aero Cloaking Core");
     }

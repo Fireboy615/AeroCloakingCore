@@ -5,6 +5,7 @@ import dev.ryanhcode.sable.sublevel.render.vanilla.VanillaChunkedSubLevelRenderD
 
 import net.fireboy.aerocloakingcore.client.AlphaSubLevelRenderQueue;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisNativeAlphaTerrain;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
 
 import net.minecraft.client.renderer.RenderType;
@@ -15,7 +16,9 @@ import org.joml.Matrix4f;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
 
 import java.util.Iterator;
@@ -24,6 +27,19 @@ import java.util.Iterator;
         targets = "dev.ryanhcode.sable.sublevel.render.dispatcher.VanillaSubLevelRenderDispatcher"
 )
 public abstract class VanillaSubLevelRenderDispatcherMixin {
+
+    @Inject(method = "renderSectionLayer", at = @At(value = "INVOKE",
+            target = "Ldev/ryanhcode/sable/sublevel/render/dispatcher/VanillaSubLevelRenderDispatcher;setupDynamicEffects(Lnet/minecraft/client/renderer/ShaderInstance;ZZ)V",
+            ordinal = 1), require = 0)
+    private void aerocloakingcore$renderIrisTranslucentTerrain(
+            Iterable<ClientSubLevel> ships, RenderType layer, ShaderInstance shader,
+            double cameraX, double cameraY, double cameraZ, Matrix4f modelView, Matrix4f projection,
+            float partialTick, CallbackInfo ci
+    ) {
+        if (layer == RenderType.translucent()) {
+            AlphaSubLevelRenderQueue.renderIrisTranslucentTerrain(shader);
+        }
+    }
 
     @ModifyVariable(
             method = "renderSectionLayer",
@@ -78,25 +94,14 @@ public abstract class VanillaSubLevelRenderDispatcherMixin {
     }
 
     /**
-     * ALPHA block geometry cannot render in its normal early terrain passes,
-     * because the depth it writes would incorrectly reject later world water
-     * and clouds.
-     *
-     * Instead of capturing only the translucent call and replaying every layer
-     * through one shader, capture EACH original terrain-layer call. That gives
-     * AlphaSubLevelRenderQueue enough information to restore the correct
-     * solid/cutout/translucent shader and Sable lighting state at the late
-     * replay point.
-     */
-    /**
      * Intercepts Sable's terrain draw without taking ownership of the invocation.
      *
      * Using WrapWithCondition instead of Redirect is important for compatibility:
      * other mods such as Vestalihy redirect this same renderChunkedSubLevel call.
      *
      * Returning true allows Sable/the downstream redirect to perform the draw.
-     * Returning false suppresses the early draw after ALPHA has been queued for
-     * the late world pass.
+     * Alpha captures each original layer for replay. Surface Alpha can also
+     * draw part of that layer during the opaque pass near full reveal.
      */
     @WrapWithCondition(
             method = "renderSectionLayer",
@@ -135,7 +140,7 @@ public abstract class VanillaSubLevelRenderDispatcherMixin {
                 CloakingClient.getViewerCloakStrength(subLevel);
 
         CloakRenderMode renderMode =
-                CloakingClient.getRenderMode(subLevel);
+                CloakingClient.getWorldAlphaRenderMode(subLevel);
 
         /*
          * No active cloak.
@@ -172,12 +177,8 @@ public abstract class VanillaSubLevelRenderDispatcherMixin {
         }
 
         if (renderMode.isAlpha()) {
-            /*
-             * ALPHA must not draw during Sable's early terrain pass.
-             *
-             * Capture the render state here, then suppress this invocation.
-             * AlphaSubLevelRenderQueue will replay it during the late pass.
-             */
+            // Capture the translucent pass. Near full reveal, Surface Alpha
+            // also lets the opaque shader draw its assigned pixels now.
             AlphaSubLevelRenderQueue.enqueue(
                     renderData,
                     renderType,
@@ -187,7 +188,8 @@ public abstract class VanillaSubLevelRenderDispatcherMixin {
                     cameraZ
             );
 
-            return false;
+            return renderMode.usesSurfaceDepthPrepass()
+                    && IrisNativeAlphaTerrain.opaqueThreshold(renderType, cloakStrength) > 0.0F;
         }
 
         return true;

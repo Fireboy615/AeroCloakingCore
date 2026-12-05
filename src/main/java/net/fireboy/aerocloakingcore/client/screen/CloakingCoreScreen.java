@@ -4,22 +4,30 @@ import net.fireboy.aerocloakingcore.block.entity.CloakingCoreBlockEntity;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
 import net.fireboy.aerocloakingcore.cloak.CloakingCoreSettings;
 import net.fireboy.aerocloakingcore.menu.CloakingCoreMenu;
+import net.fireboy.aerocloakingcore.network.ServerConfigClientState;
 import net.fireboy.aerocloakingcore.network.UpdateCloakingCoreLinkFrequencyPayload;
+import net.fireboy.aerocloakingcore.network.UpdateCloakingCoreRevealDistancePayload;
 import net.fireboy.aerocloakingcore.network.UpdateCloakingCoreSettingsPayload;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.AbstractSliderButton;
 import net.minecraft.client.gui.components.CycleButton;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.Tooltip;
+import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 
 import net.neoforged.neoforge.network.PacketDistributor;
+import org.lwjgl.glfw.GLFW;
 
+import java.math.BigDecimal;
 import java.util.Locale;
 import java.util.function.DoubleConsumer;
 import java.util.function.DoubleFunction;
@@ -33,18 +41,19 @@ import java.util.function.DoubleFunction;
 public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu> {
 
     private static final int GUI_WIDTH = 176;
-    private static final int GUI_HEIGHT = 242;
+    private static final ResourceLocation CONTAINER_TEXTURE =
+            ResourceLocation.withDefaultNamespace("textures/gui/container/generic_54.png");
+    // Vanilla's chest inventory strip starts at V=126. Trim four blank
+    // rows above its slots to fit both panels at a scaled height of 240.
+    private static final int INVENTORY_TEXTURE_Y = 130;
+    private static final int INVENTORY_HEIGHT = 92;
 
     private static final int CONTROL_X = 8;
     private static final int CONTROL_WIDTH = 160;
-
-    private static final int INVENTORY_X = 7;
-    private static final int INVENTORY_Y = 169;
-    private static final int HOTBAR_Y = 225;
-
-    private static final int FREQ_FIRST_X = 14;
-    private static final int FREQ_SECOND_X = 36;
-    private static final int FREQ_Y = 132;
+    private static final int REVEALED_CENTER_X = 29;
+    private static final int DISTANCE_INPUT_X = 122;
+    private static final int DISTANCE_INPUT_WIDTH = 46;
+    private static final int DISTANCE_INPUT_Y = 27;
 
     /** Prevents an older server echo from snapping the slider backwards. */
     private static final long LOCAL_EDIT_GRACE_NANOS = 300_000_000L;
@@ -55,6 +64,8 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
     private boolean cloakRopeConnectedSubLevels;
 
     private ValueSlider strengthSlider;
+    private DistanceInput fullyRevealedInput;
+    private DistanceInput fullyInvisibleInput;
     private CycleButton<CloakRenderMode> renderModeButton;
     private CycleButton<Boolean> connectedSublevelsButton;
     private CycleButton<Boolean> ropeConnectedSublevelsButton;
@@ -70,7 +81,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
         super(menu, playerInventory, title);
 
         imageWidth = GUI_WIDTH;
-        imageHeight = GUI_HEIGHT;
+        imageHeight = CloakingCoreMenu.INVENTORY_PANEL_Y + INVENTORY_HEIGHT;
 
         CloakingCoreSettings settings = menu.getInitialSettings();
         cloakStrength = settings.cloakStrength();
@@ -82,11 +93,12 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
     @Override
     protected void init() {
         super.init();
+        draggingStrengthSlider = false;
 
         strengthSlider = new ValueSlider(
-                leftPos + CONTROL_X,
-                topPos + 24,
-                CONTROL_WIDTH,
+                leftPos + 53,
+                topPos + DISTANCE_INPUT_Y,
+                66,
                 16,
                 0.0,
                 1.0,
@@ -98,11 +110,17 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                     sendSettings(true);
                 },
                 value -> Component.translatable(
-                        "screen.aerocloakingcore.cloaking_core.strength",
+                        "screen.aerocloakingcore.cloaking_core.strength_compact",
                         Math.round(value * 100.0)
                 )
         );
         addRenderableWidget(strengthSlider);
+
+        fullyRevealedInput = addRenderableWidget(new DistanceInput(
+                REVEALED_CENTER_X - DISTANCE_INPUT_WIDTH / 2, true
+        ));
+        fullyInvisibleInput = addRenderableWidget(new DistanceInput(DISTANCE_INPUT_X, false));
+        refreshRevealDistances();
 
         renderModeButton = addRenderableWidget(
                 CycleButton.<CloakRenderMode>builder(CloakingCoreScreen::renderModeName)
@@ -110,7 +128,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                         .withInitialValue(renderMode)
                         .create(
                                 leftPos + CONTROL_X,
-                                topPos + 44,
+                                topPos + 51,
                                 CONTROL_WIDTH,
                                 16,
                                 Component.literal("Render Mode"),
@@ -131,7 +149,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                         .withInitialValue(cloakConnectedSubLevels)
                         .create(
                                 leftPos + 8,
-                                topPos + 64,
+                                topPos + 68,
                                 78,
                                 16,
                                 Component.literal("Attached"),
@@ -152,7 +170,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                         .withInitialValue(cloakRopeConnectedSubLevels)
                         .create(
                                 leftPos + 90,
-                                topPos + 64,
+                                topPos + 68,
                                 78,
                                 16,
                                 Component.literal("Ropes"),
@@ -194,8 +212,9 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             }
         }
 
-        if (draggingStrengthSlider
-                || strengthSlider == null
+        refreshRevealDistances();
+
+        if (strengthSlider == null || draggingStrengthSlider
                 || !menu.hasServerStats()
                 || System.nanoTime() < ignoreServerStrengthUntilNanos) {
             return;
@@ -219,6 +238,9 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             double mouseY,
             int button
     ) {
+        if (getFocused() instanceof DistanceInput input && !input.isMouseOver(mouseX, mouseY)) {
+            setFocused(null);
+        }
         Slot hovered = getSlotUnderMouse();
 
         if (hovered instanceof CloakingCoreMenu.FrequencySlot frequencySlot
@@ -245,9 +267,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             return true;
         }
 
-        if (button == 0
-                && strengthSlider != null
-                && strengthSlider.isMouseOver(mouseX, mouseY)) {
+        if (button == 0 && strengthSlider.isMouseOver(mouseX, mouseY)) {
             draggingStrengthSlider = true;
         }
 
@@ -262,9 +282,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             double dragX,
             double dragY
     ) {
-        if (button == 0
-                && draggingStrengthSlider
-                && strengthSlider != null) {
+        if (button == 0 && draggingStrengthSlider) {
             strengthSlider.setValueFromScreenMouse(mouseX);
             return true;
         }
@@ -285,13 +303,9 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             int button
     ) {
         if (button == 0 && draggingStrengthSlider) {
-            if (strengthSlider != null) {
-                strengthSlider.setValueFromScreenMouse(mouseX);
-            }
-
+            strengthSlider.setValueFromScreenMouse(mouseX);
             draggingStrengthSlider = false;
-            ignoreServerStrengthUntilNanos =
-                    System.nanoTime() + LOCAL_EDIT_GRACE_NANOS;
+            ignoreServerStrengthUntilNanos = System.nanoTime() + LOCAL_EDIT_GRACE_NANOS;
         }
 
         return super.mouseReleased(mouseX, mouseY, button);
@@ -311,6 +325,38 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
     }
 
     @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (getFocused() instanceof DistanceInput input) {
+            if (keyCode == GLFW.GLFW_KEY_ESCAPE) {
+                input.setValue(input.syncedText);
+                setFocused(null);
+                return true;
+            }
+            if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+                setFocused(null);
+                return true;
+            }
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
+    }
+
+    @Override
+    public void setFocused(GuiEventListener listener) {
+        if (getFocused() instanceof DistanceInput input && listener != input) {
+            input.submit();
+        }
+        super.setFocused(listener);
+        refreshRevealDistances();
+    }
+
+    private void refreshRevealDistances() {
+        if (fullyRevealedInput != null && fullyInvisibleInput != null) {
+            fullyRevealedInput.refresh(menu.getFullyRevealedDistance());
+            fullyInvisibleInput.refresh(menu.getRevealStartDistance());
+        }
+    }
+
+    @Override
     protected void renderLabels(
             GuiGraphics guiGraphics,
             int mouseX,
@@ -320,21 +366,89 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 font,
                 title,
                 imageWidth / 2,
-                6,
+                4,
                 0x343434
         );
 
+        drawRevealDistances(guiGraphics);
         drawSystemOverview(guiGraphics);
         drawRedstoneLink(guiGraphics);
 
         guiGraphics.drawString(
                 font,
-                Component.translatable("container.inventory"),
-                INVENTORY_X,
-                158,
+                playerInventoryTitle,
+                8,
+                CloakingCoreMenu.INVENTORY_PANEL_Y + 1,
                 0x404040,
                 false
         );
+    }
+
+    private void drawRevealDistances(GuiGraphics guiGraphics) {
+        int invisibleCenter = DISTANCE_INPUT_X + DISTANCE_INPUT_WIDTH / 2;
+        drawDistanceLabel(guiGraphics, Component.translatable("screen.aerocloakingcore.cloaking_core.fully_revealed"),
+                REVEALED_CENTER_X, 18);
+        drawDistanceLabel(guiGraphics, Component.translatable("screen.aerocloakingcore.cloaking_core.fully_invisible"),
+                invisibleCenter, 18);
+        if (menu.isRevealTargetEditable()) {
+            double serverMinimum = ServerConfigClientState.get().settings().fullyVisibleDistance();
+            drawDistanceLabel(guiGraphics, Component.translatable("screen.aerocloakingcore.cloaking_core.minimum_distance",
+                    formatDistance(serverMinimum)), REVEALED_CENTER_X, 44);
+            drawDistanceLabel(guiGraphics, Component.translatable("screen.aerocloakingcore.cloaking_core.minimum_distance",
+                    formatDistance(menu.getMinimumRevealDistance())), invisibleCenter, 44);
+        }
+    }
+
+    private void drawDistanceLabel(GuiGraphics guiGraphics, Component label, int centerX, int y) {
+        String text = label.getString();
+        float scale = 0.66F;
+        drawScaledString(guiGraphics, text, centerX - Math.round(font.width(text) * scale / 2), y, scale, 0x5E5140);
+    }
+
+    private static String formatDistance(double blocks) {
+        return String.format(Locale.ROOT, "%.2f", blocks).replaceFirst("\\.?0+$", "");
+    }
+
+    private final class DistanceInput extends EditBox {
+        private final boolean fullyRevealed;
+        private String syncedText = "";
+        private long ignoreServerUntilNanos;
+
+        private DistanceInput(int x, boolean fullyRevealed) {
+            super(font, leftPos + x, topPos + DISTANCE_INPUT_Y, DISTANCE_INPUT_WIDTH, 16,
+                    Component.translatable(fullyRevealed
+                            ? "screen.aerocloakingcore.cloaking_core.fully_revealed"
+                            : "screen.aerocloakingcore.cloaking_core.fully_invisible"));
+            this.fullyRevealed = fullyRevealed;
+            setMaxLength(9);
+            setFilter(value -> value.matches("[0-9]{0,6}(\\.[0-9]{0,2})?"));
+            setHint(Component.literal("—"));
+            setTooltip(Tooltip.create(Component.translatable(fullyRevealed
+                    ? "screen.aerocloakingcore.cloaking_core.fully_revealed.tooltip"
+                    : "screen.aerocloakingcore.cloaking_core.reveal_distance.tooltip")));
+        }
+
+        private void submit() {
+            String value = getValue();
+            if (menu.isRevealTargetEditable() && !value.isEmpty() && !value.equals(".") && !value.equals(syncedText)) {
+                int target = new BigDecimal(value).movePointRight(2).intValueExact();
+                ignoreServerUntilNanos = System.nanoTime() + LOCAL_EDIT_GRACE_NANOS;
+                PacketDistributor.sendToServer(new UpdateCloakingCoreRevealDistancePayload(
+                        menu.containerId, fullyRevealed, target
+                ));
+            }
+        }
+
+        private void refresh(double distance) {
+            active = menu.isRevealTargetEditable();
+            if (!isFocused() && (!active || System.nanoTime() >= ignoreServerUntilNanos)) {
+                syncedText = active ? formatDistance(distance) : "";
+                if (!syncedText.equals(getValue())) {
+                    setValue(syncedText);
+                    moveCursorToStart(false);
+                }
+            }
+        }
     }
 
     private void drawSystemOverview(GuiGraphics guiGraphics) {
@@ -344,17 +458,17 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 font,
                 Component.literal("Cloaking System"),
                 10,
-                85,
+                86,
                 0x4A3D2B,
                 false
         );
 
-        drawStatusIndicator(guiGraphics, status, 164, 88);
+        drawStatusIndicator(guiGraphics, status, 164, 89);
         drawRightAlignedString(
                 guiGraphics,
                 statusText(status),
                 158,
-                85,
+                86,
                 statusColor(status)
         );
 
@@ -362,39 +476,12 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
         int rightX = 90;
         int rightEdge = 166;
 
-        guiGraphics.drawString(
-                font,
-                Component.literal("CORE"),
-                leftX,
-                96,
-                0x765F37,
-                false
-        );
-        guiGraphics.drawString(
-                font,
-                Component.literal("SHIP"),
-                rightX,
-                96,
-                0x765F37,
-                false
-        );
-
-        guiGraphics.drawString(
-                font,
-                Component.literal(String.format(
-                        Locale.ROOT,
-                        "%.0f RPM",
-                        menu.getRpm()
-                )),
-                leftX,
-                106,
-                0x343434,
-                false
-        );
+        drawScaledString(guiGraphics, String.format(Locale.ROOT, "Core: %.0f RPM", menu.getRpm()),
+                leftX, 96, 0.78F, 0x343434);
 
         String shipLine = String.format(
                 Locale.ROOT,
-                "%d core%s  %.0f avg",
+                "Ship: %d core%s  %.0f avg",
                 menu.getSystemCoreCount(),
                 menu.getSystemCoreCount() == 1 ? "" : "s",
                 menu.getSystemRpm()
@@ -403,8 +490,8 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 guiGraphics,
                 shipLine,
                 rightEdge,
-                106,
-                0.78F,
+                96,
+                0.72F,
                 0x343434
         );
 
@@ -425,7 +512,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 font,
                 Component.literal(coreCapacity),
                 leftX,
-                115,
+                104,
                 0x565656,
                 false
         );
@@ -433,14 +520,14 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 guiGraphics,
                 shipCapacity,
                 rightEdge,
-                115,
+                104,
                 0x565656
         );
 
         drawCapacityBar(
                 guiGraphics,
                 leftX,
-                125,
+                114,
                 70,
                 menu.getAssignedBlocks(),
                 menu.getCorePotentialCapacity()
@@ -448,7 +535,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
         drawCapacityBar(
                 guiGraphics,
                 rightX,
-                125,
+                114,
                 rightEdge - rightX,
                 menu.getSystemBlocks(),
                 menu.getSystemOperationalCapacity()
@@ -456,13 +543,12 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
 
         String metrics = String.format(
                 Locale.ROOT,
-                "%s SU   %d%% eff   R %.1f   T %.1fs",
+                "%s SU   %d%% eff   T %.1fs",
                 formatSu(getDisplayedSu()),
                 Math.round(menu.getSystemEfficiencyFactor() * 100.0F),
-                menu.getRevealStartDistance(),
                 menu.getTransitionSeconds()
         );
-        drawScaledString(guiGraphics, metrics, 10, 130, 0.69F, 0x5E5140);
+        drawScaledString(guiGraphics, metrics, 10, 119, 0.69F, 0x5E5140);
     }
 
     private void drawRedstoneLink(GuiGraphics guiGraphics) {
@@ -470,7 +556,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 font,
                 Component.literal("Redstone Link"),
                 60,
-                136,
+                CloakingCoreMenu.FREQUENCY_Y,
                 0x40372D,
                 false
         );
@@ -478,7 +564,7 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 guiGraphics,
                 "0-15 -> cloak strength",
                 60,
-                145,
+                CloakingCoreMenu.FREQUENCY_Y + 9,
                 0.68F,
                 0x6C5A47
         );
@@ -652,61 +738,45 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
             int mouseY
     ) {
         drawCreateControlPanel(guiGraphics);
-        drawInventoryPanel(guiGraphics);
+        guiGraphics.blit(CONTAINER_TEXTURE, leftPos, topPos + CloakingCoreMenu.INVENTORY_PANEL_Y,
+                0, INVENTORY_TEXTURE_Y, imageWidth, INVENTORY_HEIGHT);
 
         drawFrequencySlot(
                 guiGraphics,
-                FREQ_FIRST_X,
-                FREQ_Y,
+                CloakingCoreMenu.FREQUENCY_FIRST_X,
+                CloakingCoreMenu.FREQUENCY_Y,
                 0xFFB64A4A,
                 0xFF7E3939,
                 0xFFB7877F
         );
         drawFrequencySlot(
                 guiGraphics,
-                FREQ_SECOND_X,
-                FREQ_Y,
+                CloakingCoreMenu.FREQUENCY_SECOND_X,
+                CloakingCoreMenu.FREQUENCY_Y,
                 0xFF4E70B8,
                 0xFF3B5687,
                 0xFF8799B9
         );
-
-        for (int row = 0; row < 3; row++) {
-            for (int column = 0; column < 9; column++) {
-                drawInventorySlot(
-                        guiGraphics,
-                        INVENTORY_X + column * 18,
-                        INVENTORY_Y + row * 18
-                );
-            }
-        }
-
-        for (int column = 0; column < 9; column++) {
-            drawInventorySlot(
-                    guiGraphics,
-                    INVENTORY_X + column * 18,
-                    HOTBAR_Y
-            );
-        }
     }
 
     private void drawCreateControlPanel(GuiGraphics guiGraphics) {
         int left = leftPos;
         int top = topPos;
         int right = leftPos + imageWidth;
+        int bottom = topPos + CloakingCoreMenu.INVENTORY_PANEL_Y;
 
         // Dark Create-style outline and grey title rail.
-        guiGraphics.fill(left - 2, top - 2, right + 2, top + 152, 0xFF282828);
-        guiGraphics.fill(left, top, right, top + 20, 0xFFAEB1AE);
-        guiGraphics.fill(left + 2, top + 2, right - 2, top + 18, 0xFFBFC1BE);
-        guiGraphics.fill(left, top + 18, right, top + 21, 0xFF555753);
+        guiGraphics.fill(left - 2, top, right + 2, bottom, 0xFF282828);
+        guiGraphics.fill(left, top, right, top + 14, 0xFFAEB1AE);
+        guiGraphics.fill(left + 2, top + 2, right - 2, top + 13, 0xFFBFC1BE);
+        guiGraphics.fill(left, top + 14, right, top + 16, 0xFF555753);
 
         // Warm Create brass/canvas body.
-        guiGraphics.fill(left, top + 21, right, top + 150, 0xFFCBB595);
-        drawCreatePattern(guiGraphics, left + 2, top + 22, right - 2, top + 149);
+        guiGraphics.fill(left, top + 16, right, bottom - 2, 0xFFCBB595);
+        drawCreatePattern(guiGraphics, left + 2, top + 17, right - 2, bottom - 2);
 
         // Lower rail of the control module.
-        guiGraphics.fill(left, top + 150, right, top + 152, 0xFF78756F);
+        guiGraphics.fill(left, bottom - 2, right, bottom, 0xFF78756F);
     }
 
     private void drawCreatePattern(
@@ -729,32 +799,6 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
                 );
             }
         }
-    }
-
-    private void drawInventoryPanel(GuiGraphics guiGraphics) {
-        int left = leftPos;
-        int top = topPos + 154;
-        int right = leftPos + imageWidth;
-        int bottom = topPos + imageHeight;
-
-        guiGraphics.fill(left - 2, top - 2, right + 2, bottom + 2, 0xFF303030);
-        guiGraphics.fill(left, top, right, bottom, 0xFFC6C6C6);
-        guiGraphics.fill(left + 1, top + 1, right - 1, top + 2, 0xFFF0F0F0);
-        guiGraphics.fill(left + 1, top + 1, left + 2, bottom - 1, 0xFFF0F0F0);
-        guiGraphics.fill(right - 2, top + 2, right - 1, bottom - 1, 0xFF767676);
-        guiGraphics.fill(left + 2, bottom - 2, right - 1, bottom - 1, 0xFF767676);
-    }
-
-    private void drawInventorySlot(GuiGraphics guiGraphics, int x, int y) {
-        int screenX = leftPos + x;
-        int screenY = topPos + y;
-
-        guiGraphics.fill(screenX - 1, screenY - 1, screenX + 17, screenY + 17, 0xFF6B6B6B);
-        guiGraphics.fill(screenX, screenY, screenX + 16, screenY + 16, 0xFF939393);
-        guiGraphics.fill(screenX, screenY, screenX + 16, screenY + 1, 0xFF505050);
-        guiGraphics.fill(screenX, screenY, screenX + 1, screenY + 16, 0xFF505050);
-        guiGraphics.fill(screenX, screenY + 15, screenX + 16, screenY + 16, 0xFFE8E8E8);
-        guiGraphics.fill(screenX + 15, screenY, screenX + 16, screenY + 16, 0xFFE8E8E8);
     }
 
     private void drawFrequencySlot(
@@ -849,21 +893,22 @@ public class CloakingCoreScreen extends AbstractContainerScreen<CloakingCoreMenu
 
             int trackLeft = x + 5;
             int trackRight = x + width - 5;
-            int trackY = y + height - 5;
+            int trackY = y + height - 4;
 
             guiGraphics.fill(trackLeft, trackY, trackRight, trackY + 2, 0xFF695D4E);
 
             int knobX = trackLeft + (int) Math.round((trackRight - trackLeft) * value);
-            guiGraphics.fill(knobX - 2, y + 2, knobX + 3, y + height - 2, 0xFF6A5A43);
-            guiGraphics.fill(knobX - 1, y + 3, knobX + 2, y + height - 3, 0xFFB89B62);
+            guiGraphics.fill(knobX - 2, trackY - 2, knobX + 3, y + height - 1, 0xFF6A5A43);
+            guiGraphics.fill(knobX - 1, trackY - 1, knobX + 2, y + height - 2, 0xFFB89B62);
 
             Minecraft minecraft = Minecraft.getInstance();
-            guiGraphics.drawCenteredString(
+            guiGraphics.drawString(
                     minecraft.font,
                     getMessage(),
-                    x + width / 2,
-                    y + 4,
-                    active ? 0x303030 : 0x777777
+                    x + (width - minecraft.font.width(getMessage())) / 2,
+                    y + 2,
+                    active ? 0x303030 : 0x777777,
+                    false
             );
         }
 

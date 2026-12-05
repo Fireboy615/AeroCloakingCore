@@ -1,5 +1,7 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.vertex.PoseStack;
 
 import dev.ryanhcode.sable.Sable;
@@ -11,6 +13,7 @@ import dev.simulated_team.simulated.content.blocks.rope.RopeStrandHolderBehavior
 
 import net.fireboy.aerocloakingcore.client.BlockEntityCloakRenderQueue;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 import net.fireboy.aerocloakingcore.client.RopeCloakRenderQueue;
 import net.fireboy.aerocloakingcore.client.TransmissionLinkageCloakCompat;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
@@ -22,7 +25,6 @@ import net.minecraft.world.level.block.entity.BlockEntity;
 
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Redirect;
 
 /**
  * Adds cloak fading to vanilla/modded BlockEntityRenderer output without ever
@@ -31,13 +33,13 @@ import org.spongepowered.asm.mixin.injection.Redirect;
  * The first implementation flushed RenderBuffers.bufferSource() around each
  * chest. That made the chest fade, but it also forced unrelated world batches
  * to draw at the wrong point in LevelRenderer, which could bring back the
- * water/cloud ordering artifacts. This version redirects only the actual BER
- * draw into Aero Cloaking Core's isolated render path.
+ * water/cloud ordering artifacts. Wrap the draw so immediate renders can
+ * still pass through other mods' hooks.
  */
 @Mixin(BlockEntityRenderDispatcher.class)
 public abstract class BlockEntityRenderDispatcherCloakMixin {
 
-    @Redirect(
+    @WrapOperation(
             method = "setupAndRender",
             at = @At(
                     value = "INVOKE",
@@ -51,7 +53,8 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
             PoseStack poseStack,
             MultiBufferSource originalBufferSource,
             int packedLight,
-            int packedOverlay
+            int packedOverlay,
+            Operation<Void> original
     ) {
         /*
          * Register the physical rope before any cloak early-return or ALPHA
@@ -85,7 +88,8 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
         SubLevel subLevel = Sable.HELPER.getContaining(blockEntity);
 
         if (!(subLevel instanceof ClientSubLevel clientSubLevel)) {
-            renderer.render(
+            original.call(
+                    renderer,
                     blockEntity,
                     partialTick,
                     poseStack,
@@ -98,9 +102,13 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
 
         float cloakStrength =
                 CloakingClient.getViewerCloakStrength(clientSubLevel);
+        CloakRenderMode renderMode = CloakingClient.getWorldAlphaRenderMode(clientSubLevel);
+        float visibleThreshold = renderMode.usesSurfaceDepthPrepass() && IrisCloakCompat.canQueueAlpha()
+                ? 0.0001F : 0.001F;
 
-        if (cloakStrength <= 0.001F) {
-            renderer.render(
+        if (cloakStrength <= visibleThreshold) {
+            original.call(
+                    renderer,
                     blockEntity,
                     partialTick,
                     poseStack,
@@ -119,9 +127,6 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
             return;
         }
 
-        CloakRenderMode renderMode =
-                CloakingClient.getRenderMode(clientSubLevel);
-
         if (renderMode.isAlpha()) {
             /*
              * Alpha BERs must be replayed after water/clouds/translucent world
@@ -129,6 +134,8 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
              */
             BlockEntityCloakRenderQueue.enqueueAlpha(
                     renderer,
+                    (entity, tick, pose, buffers, light, overlay) ->
+                            original.call(renderer, entity, tick, pose, buffers, light, overlay),
                     blockEntity,
                     partialTick,
                     poseStack,
@@ -146,6 +153,8 @@ public abstract class BlockEntityRenderDispatcherCloakMixin {
          */
         BlockEntityCloakRenderQueue.renderDitherNow(
                 renderer,
+                (entity, tick, pose, buffers, light, overlay) ->
+                        original.call(renderer, entity, tick, pose, buffers, light, overlay),
                 blockEntity,
                 partialTick,
                 poseStack,

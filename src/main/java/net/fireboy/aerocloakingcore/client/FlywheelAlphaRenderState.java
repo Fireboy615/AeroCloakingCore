@@ -1,5 +1,9 @@
 package net.fireboy.aerocloakingcore.client;
 
+import dev.engine_room.flywheel.api.visualization.VisualizationManager;
+import net.fireboy.aerocloakingcore.mixin.client.FlywheelVisualizationManagerAccessor;
+import net.minecraft.client.Minecraft;
+
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -16,6 +20,7 @@ public final class FlywheelAlphaRenderState {
             new AtomicBoolean(false);
 
     private static volatile boolean lateAlphaPass;
+    private static FlywheelLateRenderContext pendingRender;
 
     private FlywheelAlphaRenderState() {
     }
@@ -23,6 +28,7 @@ public final class FlywheelAlphaRenderState {
     public static void beginFrame() {
         ALPHA_ACTIVE_THIS_FRAME.set(false);
         lateAlphaPass = false;
+        pendingRender = null;
     }
 
     public static void markAlphaActive() {
@@ -37,7 +43,35 @@ public final class FlywheelAlphaRenderState {
         return lateAlphaPass;
     }
 
-    public static void setLateAlphaPass(boolean late) {
-        lateAlphaPass = late;
+    public static void enqueue(FlywheelLateRenderContext context) {
+        pendingRender = context;
+    }
+
+    static boolean hasQueuedRender() {
+        return pendingRender != null;
+    }
+
+    static void renderQueued() {
+        FlywheelLateRenderContext context = pendingRender;
+        pendingRender = null;
+        if (context != null) {
+            renderLate(context);
+        }
+    }
+
+    public static void renderLate(FlywheelLateRenderContext context) {
+        if (!(VisualizationManager.get(context.level()) instanceof FlywheelVisualizationManagerAccessor accessor)) {
+            return;
+        }
+        var profiler = Minecraft.getInstance().getProfiler();
+        profiler.push("aero_flywheel_alpha");
+        lateAlphaPass = true;
+        try {
+            // Reuse the prepared visuals without firing Flywheel's render event again.
+            accessor.aerocloakingcore$renderPreparedFrame(context);
+        } finally {
+            lateAlphaPass = false;
+            profiler.pop();
+        }
     }
 }

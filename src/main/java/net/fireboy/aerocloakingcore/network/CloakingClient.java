@@ -8,6 +8,7 @@ import dev.ryanhcode.sable.sublevel.SubLevel;
 
 import net.fireboy.aerocloakingcore.client.CloakEasing;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 import net.fireboy.aerocloakingcore.cloak.CloakingCoreSettings;
 import net.fireboy.aerocloakingcore.cloak.CloakDistanceMode;
 import net.fireboy.aerocloakingcore.cloak.CloakingServerSettings;
@@ -18,6 +19,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 
 import org.joml.Vector3d;
 
@@ -97,6 +100,7 @@ public final class CloakingClient {
      */
     private static final int HULL_DIRECTION_RANGE = 2;
     private static final double HULL_POINT_EPSILON = 1.0E-4;
+    private static final double HULL_TRANSITION_BLOCKS = 1.0;
     private static final long MAX_HULL_SCAN_VOLUME = 2_000_000L;
     private static final List<HullDirection> HULL_DIRECTIONS =
             createHullDirections();
@@ -174,6 +178,7 @@ public final class CloakingClient {
     private static boolean withinRenderFrame;
 
     public static void beginRenderFrame() {
+        IrisCloakCompat.beginFrame();
         FRAME_VIEWER_STRENGTH.clear();
         withinRenderFrame = true;
     }
@@ -314,15 +319,21 @@ public final class CloakingClient {
                 } else {
                     setTargetStrength(id, 0.0F);
                 }
-                if (getCloakStrength(id) > 0.001F) {
-                    UUID leavingGroup = GROUP_IDS.getOrDefault(id, id);
-                    incomingGroups.computeIfAbsent(
-                            leavingGroup, ignored -> ConcurrentHashMap.newKeySet()
-                    ).add(id);
-                } else {
+                // A departing sublevel can retain its rendering settings
+                // while its own fade-out finishes, but must NOT be treated as
+                // still belonging to the host's physical cloak group.
+                // Keeping it in incomingGroups allowed its distant geometry
+                // to reveal the parent ship through proximity checks.
+                if (getCloakStrength(id) <= 0.001F) {
                     GROUP_IDS.remove(id);
                 }
             }
+        }
+
+        // Proximity distance results depend on the live member set. A split
+        // must invalidate them immediately, not only when the cache expires.
+        if (!GROUP_MEMBERS.equals(incomingGroups)) {
+            BLOCK_DISTANCE_CACHE.clear();
         }
 
         SERVER_SUBLEVELS.clear();
@@ -446,6 +457,18 @@ public final class CloakingClient {
     }
 
     public static CloakRenderMode getRenderMode(UUID subLevelId) {
+        return IrisCloakCompat.isActive() && !IrisCloakCompat.isReplayingAlpha()
+                ? CloakRenderMode.DITHER
+                : IrisCloakCompat.applyClassicAlphaOverride(getConfiguredRenderMode(subLevelId));
+    }
+
+    public static CloakRenderMode getWorldAlphaRenderMode(ClientSubLevel subLevel) {
+        return !IrisCloakCompat.isActive() || IrisCloakCompat.canQueueAlpha()
+                ? IrisCloakCompat.applyClassicAlphaOverride(getConfiguredRenderMode(subLevel.getUniqueId()))
+                : CloakRenderMode.DITHER;
+    }
+
+    public static CloakRenderMode getConfiguredRenderMode(UUID subLevelId) {
         CloakingCoreSettings settings = CORE_SETTINGS.get(subLevelId);
 
         return settings != null
@@ -596,8 +619,12 @@ public final class CloakingClient {
             SubLevel viewerSubLevel,
             long now
     ) {
+        // Only an actively cloaked sublevel can reveal its cloak group to
+        // riders. Detached children can retain old fade-out metadata, but
+        // standing aboard them must not reveal a distant former parent.
         UUID currentViewerSubLevelId =
                 viewerSubLevel != null
+                        && SERVER_SUBLEVELS.contains(viewerSubLevel.getUniqueId())
                         ? visibilityKey(viewerSubLevel.getUniqueId())
                         : null;
 
@@ -924,21 +951,9 @@ public final class CloakingClient {
 
                 testedAny = true;
 
-                if (broadPhase <= HULL_POINT_EPSILON
-                        && isInsideCachedConvexEnvelope(
-                                clientSubLevel, x, y, z
-                        )) {
-                    best = 0.0;
-                    break;
-                }
-
                 best = Math.min(
                         best,
-                        distanceToNearestRealBlock(
-                                clientSubLevel,
-                                x, y, z,
-                                best
-                        )
+                        distanceToShipSurface(clientSubLevel, x, y, z, best, maxDistance, broadPhase)
                 );
 
                 if (best <= 0.0) {
@@ -955,21 +970,7 @@ public final class CloakingClient {
             );
 
             if (broadPhase < best) {
-                if (broadPhase <= HULL_POINT_EPSILON
-                        && isInsideCachedConvexEnvelope(
-                                fallbackSubLevel, x, y, z
-                        )) {
-                    best = 0.0;
-                } else {
-                    best = Math.min(
-                            best,
-                            distanceToNearestRealBlock(
-                                    fallbackSubLevel,
-                                    x, y, z,
-                                    best
-                            )
-                    );
-                }
+                best = Math.min(best, distanceToShipSurface(fallbackSubLevel, x, y, z, best, maxDistance, broadPhase));
             }
         }
 
@@ -980,12 +981,38 @@ public final class CloakingClient {
         return best;
     }
 
-    /**
-     * Tests whether the world-space point lies inside the cached convex
-     * envelope of this sublevel. The point is transformed into the same local
-     * plot coordinates used by Sable's blocks before the cheap plane test.
-     */
-    private static boolean isInsideCachedConvexEnvelope(
+    public static void invalidateHullForChunk(LevelChunk chunk) {
+        if (!chunk.getLevel().isClientSide() || HULL_ENVELOPES.isEmpty()) {
+            return;
+        }
+
+        SubLevel ship = Sable.HELPER.getContaining(chunk.getLevel(), chunk.getPos());
+        if (ship != null && HULL_ENVELOPES.remove(ship.getUniqueId()) != null) {
+            UUID groupId = visibilityKey(ship.getUniqueId());
+            BLOCK_DISTANCE_CACHE.keySet().removeIf(key -> key.groupId().equals(groupId));
+        }
+    }
+
+    private static double distanceToShipSurface(
+            ClientSubLevel subLevel, double x, double y, double z, double limit, double maxDistance, double broadPhase
+    ) {
+        double hullDistance = broadPhase < HULL_TRANSITION_BLOCKS
+                ? distanceOutsideCachedConvexEnvelope(subLevel, x, y, z)
+                : HULL_TRANSITION_BLOCKS;
+        if (hullDistance <= 0.0) {
+            return broadPhase;
+        }
+        if (hullDistance >= HULL_TRANSITION_BLOCKS) {
+            return distanceToNearestRealBlock(subLevel, x, y, z, limit);
+        }
+        // A sparse ship can have several blocks of air just outside its hull.
+        // Blend into the real-block distance over the first block outside the hull.
+        double progress = hullDistance / HULL_TRANSITION_BLOCKS;
+        double blockDistance = distanceToNearestRealBlock(subLevel, x, y, z, maxDistance);
+        return Math.max(broadPhase, blockDistance * progress * progress * (3.0 - 2.0 * progress));
+    }
+
+    private static double distanceOutsideCachedConvexEnvelope(
             ClientSubLevel subLevel,
             double worldX,
             double worldY,
@@ -993,7 +1020,7 @@ public final class CloakingClient {
     ) {
         var plotBounds = subLevel.getPlot().getBoundingBox();
         if (plotBounds == null) {
-            return false;
+            return HULL_TRANSITION_BLOCKS;
         }
 
         int minX = plotBounds.minX();
@@ -1004,22 +1031,20 @@ public final class CloakingClient {
         int maxZ = plotBounds.maxZ();
 
         if (maxX < minX || maxY < minY || maxZ < minZ) {
-            return false;
+            return HULL_TRANSITION_BLOCKS;
         }
 
         Vector3d local = new Vector3d(worldX, worldY, worldZ);
         subLevel.renderPose().transformPositionInverse(local);
 
-        // The swept/global AABB can contain large empty corners on a rotated
-        // ship. Avoid building a hull at all unless the point is inside the
-        // local plot bounds first.
-        if (local.x < minX - HULL_POINT_EPSILON
-                || local.x > maxX + 1.0 + HULL_POINT_EPSILON
-                || local.y < minY - HULL_POINT_EPSILON
-                || local.y > maxY + 1.0 + HULL_POINT_EPSILON
-                || local.z < minZ - HULL_POINT_EPSILON
-                || local.z > maxZ + 1.0 + HULL_POINT_EPSILON) {
-            return false;
+        // The axis-aligned hull planes already exclude points beyond this margin.
+        if (local.x < minX - HULL_TRANSITION_BLOCKS
+                || local.x > maxX + 1.0 + HULL_TRANSITION_BLOCKS
+                || local.y < minY - HULL_TRANSITION_BLOCKS
+                || local.y > maxY + 1.0 + HULL_TRANSITION_BLOCKS
+                || local.z < minZ - HULL_TRANSITION_BLOCKS
+                || local.z > maxZ + 1.0 + HULL_TRANSITION_BLOCKS) {
+            return HULL_TRANSITION_BLOCKS;
         }
 
         HullBoundsKey boundsKey = new HullBoundsKey(
@@ -1032,12 +1057,12 @@ public final class CloakingClient {
             envelope = buildHullEnvelope(subLevel, boundsKey);
             if (envelope == null) {
                 HULL_ENVELOPES.remove(subLevelId);
-                return false;
+                return HULL_TRANSITION_BLOCKS;
             }
             HULL_ENVELOPES.put(subLevelId, envelope);
         }
 
-        return envelope.contains(local.x, local.y, local.z);
+        return envelope.distanceOutside(local.x, local.y, local.z);
     }
 
     private static HullEnvelope buildHullEnvelope(
@@ -1074,45 +1099,28 @@ public final class CloakingClient {
         java.util.Arrays.fill(minimum, Double.POSITIVE_INFINITY);
         java.util.Arrays.fill(maximum, Double.NEGATIVE_INFINITY);
 
-        Level level = subLevel.getLevel();
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
-        int occupied = 0;
-
-        for (int x = bounds.minX(); x <= bounds.maxX(); x++) {
-            for (int y = bounds.minY(); y <= bounds.maxY(); y++) {
-                for (int z = bounds.minZ(); z <= bounds.maxZ(); z++) {
-                    pos.set(x, y, z);
-                    if (level.getBlockState(pos).isAir()) {
-                        continue;
-                    }
-
-                    occupied++;
-                    for (int i = 0; i < directionCount; i++) {
-                        HullDirection direction = HULL_DIRECTIONS.get(i);
-
-                        double minDot = direction.dx() * (direction.dx() >= 0 ? x : x + 1.0)
-                                + direction.dy() * (direction.dy() >= 0 ? y : y + 1.0)
-                                + direction.dz() * (direction.dz() >= 0 ? z : z + 1.0);
-                        double maxDot = direction.dx() * (direction.dx() >= 0 ? x + 1.0 : x)
-                                + direction.dy() * (direction.dy() >= 0 ? y + 1.0 : y)
-                                + direction.dz() * (direction.dz() >= 0 ? z + 1.0 : z);
-
-                        if (minDot < minimum[i]) {
-                            minimum[i] = minDot;
-                        }
-                        if (maxDot > maximum[i]) {
-                            maximum[i] = maxDot;
-                        }
-                    }
+        HullEnvelope envelope = new HullEnvelope(bounds, minimum, maximum);
+        var plot = subLevel.getPlot();
+        for (var holder : plot.getLoadedChunks()) {
+            LevelChunk chunk = holder.getChunk();
+            // A full chunk refresh can replace a holder at the same position.
+            if (chunk == null || plot.getChunk(plot.toLocal(chunk.getPos())) != chunk) {
+                continue;
+            }
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection section = sections[i];
+                if (section != null && !section.hasOnlyAir()) {
+                    envelope.includeSection(
+                            section, chunk.getPos().getMinBlockX(),
+                            chunk.getSectionYFromSectionIndex(i) * 16,
+                            chunk.getPos().getMinBlockZ()
+                    );
                 }
             }
         }
-
-        if (occupied == 0) {
-            return null;
-        }
-
-        return new HullEnvelope(bounds, minimum, maximum);
+        // Every occupied block contributes to every support plane.
+        return minimum[0] == Double.POSITIVE_INFINITY ? null : envelope;
     }
 
     private static List<HullDirection> createHullDirections() {
@@ -1158,10 +1166,8 @@ public final class CloakingClient {
     }
 
     /**
-     * Searches outward from the transformed subject position until the closest
-     * non-air block cube is known.  Because renderPose is a rigid transform,
-     * distances in this local coordinate system are the same as world-space
-     * distances.
+     * Finds the closest non-air block cube in the ship's loaded sections.
+     * The rigid render pose preserves distances in plot coordinates.
      */
     private static double distanceToNearestRealBlock(
             ClientSubLevel subLevel,
@@ -1184,80 +1190,71 @@ public final class CloakingClient {
         Vector3d local = new Vector3d(worldX, worldY, worldZ);
         subLevel.renderPose().transformPositionInverse(local);
 
-        Level level = subLevel.getLevel();
-        int centerX = floorToInt(local.x);
-        int centerY = floorToInt(local.y);
-        int centerZ = floorToInt(local.z);
-        int maxShell = (int) Math.ceil(maxDistance) + 1;
-
-        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         double bestSquared = maxDistance * maxDistance;
-        boolean found = false;
-
-        for (int shell = 0; shell <= maxShell; shell++) {
-            for (int dx = -shell; dx <= shell; dx++) {
-                for (int dy = -shell; dy <= shell; dy++) {
-                    for (int dz = -shell; dz <= shell; dz++) {
-                        if (shell > 0
-                                && Math.abs(dx) != shell
-                                && Math.abs(dy) != shell
-                                && Math.abs(dz) != shell) {
-                            continue;
-                        }
-
-                        int blockX = centerX + dx;
-                        int blockY = centerY + dy;
-                        int blockZ = centerZ + dz;
-
-                        double candidateSquared = distanceToUnitBlockSquared(
-                                local.x, local.y, local.z,
-                                blockX, blockY, blockZ
-                        );
-
-                        if (candidateSquared > bestSquared) {
-                            continue;
-                        }
-
-                        pos.set(blockX, blockY, blockZ);
-                        if (level.getBlockState(pos).isAir()) {
-                            continue;
-                        }
-
-                        found = true;
-                        bestSquared = candidateSquared;
-
-                        if (bestSquared <= 1.0E-8) {
-                            return 0.0;
-                        }
-                    }
-                }
+        var plot = subLevel.getPlot();
+        for (var holder : plot.getLoadedChunks()) {
+            LevelChunk chunk = holder.getChunk();
+            if (chunk == null || plot.getChunk(plot.toLocal(chunk.getPos())) != chunk) {
+                continue;
             }
 
-            /*
-             * Every cube in the next Chebyshev shell is at least `shell`
-             * blocks away along one axis. Once the best hit is no farther than
-             * that, no later shell can beat it.
-             */
-            if (found && bestSquared <= (double) shell * shell) {
-                break;
+            int minX = chunk.getPos().getMinBlockX();
+            int minZ = chunk.getPos().getMinBlockZ();
+            double dx = axisDistance(local.x, minX, minX + 16.0);
+            double dz = axisDistance(local.z, minZ, minZ + 16.0);
+            double horizontalSquared = dx * dx + dz * dz;
+            if (horizontalSquared >= bestSquared) {
+                continue;
+            }
+
+            LevelChunkSection[] sections = chunk.getSections();
+            for (int i = 0; i < sections.length; i++) {
+                LevelChunkSection section = sections[i];
+                if (section == null || section.hasOnlyAir()) {
+                    continue;
+                }
+
+                int minY = chunk.getSectionYFromSectionIndex(i) * 16;
+                double dy = axisDistance(local.y, minY, minY + 16.0);
+                if (horizontalSquared + dy * dy >= bestSquared) {
+                    continue;
+                }
+
+                bestSquared = nearestBlockInSectionSquared(section, local, minX, minY, minZ, bestSquared);
+                if (bestSquared <= 1.0E-8) {
+                    return 0.0;
+                }
             }
         }
 
-        return found ? Math.sqrt(bestSquared) : maxDistance;
+        return Math.sqrt(bestSquared);
     }
 
-    private static double distanceToUnitBlockSquared(
-            double x,
-            double y,
-            double z,
-            int blockX,
-            int blockY,
-            int blockZ
+    private static double nearestBlockInSectionSquared(
+            LevelChunkSection section, Vector3d local, int minX, int minY, int minZ, double bestSquared
     ) {
-        double dx = axisDistance(x, blockX, blockX + 1.0);
-        double dy = axisDistance(y, blockY, blockY + 1.0);
-        double dz = axisDistance(z, blockZ, blockZ + 1.0);
-        return dx * dx + dy * dy + dz * dz;
+        for (int y = 0; y < 16; y++) {
+            double dy = axisDistance(local.y, minY + y, minY + y + 1.0);
+            double ySquared = dy * dy;
+            if (ySquared >= bestSquared) {
+                continue;
+            }
+            for (int z = 0; z < 16; z++) {
+                double dz = axisDistance(local.z, minZ + z, minZ + z + 1.0);
+                double yzSquared = ySquared + dz * dz;
+                if (yzSquared >= bestSquared) {
+                    continue;
+                }
+                for (int x = 0; x < 16; x++) {
+                    double dx = axisDistance(local.x, minX + x, minX + x + 1.0);
+                    double blockSquared = yzSquared + dx * dx;
+                    if (blockSquared < bestSquared && !section.getBlockState(x, y, z).isAir()) {
+                        bestSquared = blockSquared;
+                    }
+                }
+            }
+        }
+        return bestSquared;
     }
 
     private static int floorToInt(double value) {
@@ -1266,7 +1263,12 @@ public final class CloakingClient {
     }
 
     private static UUID visibilityKey(UUID subLevelId) {
-        return GROUP_IDS.getOrDefault(subLevelId, subLevelId);
+        // GROUP_IDS deliberately survives briefly for a departing sublevel's
+        // visual fade. Logical group membership does not: only IDs in the
+        // latest authoritative server snapshot may affect the former host.
+        return SERVER_SUBLEVELS.contains(subLevelId)
+                ? GROUP_IDS.getOrDefault(subLevelId, subLevelId)
+                : subLevelId;
     }
 
     private static double distanceToBounds(
@@ -1314,7 +1316,8 @@ public final class CloakingClient {
     }
 
     private static double fullyVisibleDistance(UUID subLevelId) {
-        return SERVER_SETTINGS.fullyVisibleDistance();
+        return CORE_SETTINGS.getOrDefault(subLevelId, CloakingCoreSettings.DEFAULT)
+                .resolveFullyRevealedDistance(SERVER_SETTINGS.fullyVisibleDistance(), fullyCloakedDistance(subLevelId));
     }
 
     private static double fullyCloakedDistance(UUID subLevelId) {
@@ -1621,7 +1624,6 @@ public final class CloakingClient {
                 )
         );
 
-        pruneOldEntityVisibilityStates(now);
         return visual;
     }
 
@@ -2128,25 +2130,11 @@ public final class CloakingClient {
         return effectiveStrength;
     }
 
-    private static void pruneOldEntityVisibilityStates(long now) {
-        if (ENTITY_VISIBILITY.size() < 256) {
-            return;
-        }
-
-        ENTITY_VISIBILITY.entrySet().removeIf(entry ->
-                now - entry.getValue().lastTouchedNanos
-                        > ENTITY_STATE_EXPIRY_NANOS
-        );
-        ENTITY_VISUAL_CACHE.keySet().removeIf(id ->
-                !ENTITY_VISIBILITY.containsKey(id)
-        );
-
-        if (BLOCK_DISTANCE_CACHE.size() >= 1024) {
-            BLOCK_DISTANCE_CACHE.entrySet().removeIf(entry ->
-                    now - entry.getValue().sampleTimeNanos()
-                            > ENTITY_STATE_EXPIRY_NANOS
-            );
-        }
+    public static void pruneExpiredCaches() {
+        long now = System.nanoTime();
+        ENTITY_VISIBILITY.values().removeIf(state -> now - state.lastTouchedNanos > ENTITY_STATE_EXPIRY_NANOS);
+        ENTITY_VISUAL_CACHE.values().removeIf(sample -> now - sample.sampleTimeNanos() > ENTITY_VISUAL_CACHE_NANOS);
+        BLOCK_DISTANCE_CACHE.values().removeIf(sample -> now - sample.sampleTimeNanos() > DISTANCE_CACHE_NANOS);
     }
 
     public static boolean shouldHideEntity(Entity entity) {
@@ -2172,11 +2160,9 @@ public final class CloakingClient {
         return Math.max(0.0F, Math.min(1.0F, value));
     }
 
-    private record HullDirection(int dx, int dy, int dz) {
-        private double epsilon() {
-            return HULL_POINT_EPSILON * Math.sqrt(
-                    (double) dx * dx + (double) dy * dy + (double) dz * dz
-            );
+    private record HullDirection(int dx, int dy, int dz, double inverseLength) {
+        private HullDirection(int dx, int dy, int dz) {
+            this(dx, dy, dz, 1.0 / Math.sqrt(dx * dx + dy * dy + dz * dz));
         }
     }
 
@@ -2195,20 +2181,55 @@ public final class CloakingClient {
             double[] minimum,
             double[] maximum
     ) {
-        private boolean contains(double x, double y, double z) {
+        private void includeSection(LevelChunkSection section, int baseX, int baseY, int baseZ) {
+            int minX = Math.max(0, bounds.minX() - baseX);
+            int maxX = Math.min(15, bounds.maxX() - baseX);
+            int minY = Math.max(0, bounds.minY() - baseY);
+            int maxY = Math.min(15, bounds.maxY() - baseY);
+            int minZ = Math.max(0, bounds.minZ() - baseZ);
+            int maxZ = Math.min(15, bounds.maxZ() - baseZ);
+            for (int y = minY; y <= maxY; y++) {
+                for (int z = minZ; z <= maxZ; z++) {
+                    for (int x = minX; x <= maxX; x++) {
+                        if (!section.getBlockState(x, y, z).isAir()) {
+                            includeBlock(baseX + x, baseY + y, baseZ + z);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void includeBlock(int x, int y, int z) {
+            for (int i = 0; i < HULL_DIRECTIONS.size(); i++) {
+                HullDirection direction = HULL_DIRECTIONS.get(i);
+                int dx = direction.dx();
+                int dy = direction.dy();
+                int dz = direction.dz();
+                double minDot = dx * (dx >= 0 ? x : x + 1.0)
+                        + dy * (dy >= 0 ? y : y + 1.0)
+                        + dz * (dz >= 0 ? z : z + 1.0);
+                double maxDot = dx * (dx >= 0 ? x + 1.0 : x)
+                        + dy * (dy >= 0 ? y + 1.0 : y)
+                        + dz * (dz >= 0 ? z + 1.0 : z);
+                minimum[i] = Math.min(minimum[i], minDot);
+                maximum[i] = Math.max(maximum[i], maxDot);
+            }
+        }
+
+        private double distanceOutside(double x, double y, double z) {
+            double distance = 0.0;
             for (int i = 0; i < HULL_DIRECTIONS.size(); i++) {
                 HullDirection direction = HULL_DIRECTIONS.get(i);
                 double dot = direction.dx() * x
                         + direction.dy() * y
                         + direction.dz() * z;
-                double epsilon = direction.epsilon();
-
-                if (dot < minimum[i] - epsilon
-                        || dot > maximum[i] + epsilon) {
-                    return false;
+                double outside = Math.max(minimum[i] - dot, dot - maximum[i]) * direction.inverseLength();
+                if (outside >= HULL_TRANSITION_BLOCKS) {
+                    return HULL_TRANSITION_BLOCKS;
                 }
+                distance = Math.max(distance, outside);
             }
-            return true;
+            return distance <= HULL_POINT_EPSILON ? 0.0 : distance;
         }
 
         private static HullEnvelope fromBounds(HullBoundsKey bounds) {

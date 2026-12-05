@@ -1,14 +1,12 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
-import dev.engine_room.flywheel.api.visualization.VisualizationManager;
-
 import net.fireboy.aerocloakingcore.client.AlphaSubLevelRenderQueue;
 import net.fireboy.aerocloakingcore.client.FlywheelAlphaRenderState;
 import net.fireboy.aerocloakingcore.client.FlywheelLateRenderContext;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
-import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.LevelRenderer;
@@ -92,14 +90,11 @@ public abstract class FlywheelLevelRendererAlphaMixin {
          * Classic Alpha has no surface pre-pass, so its existing behaviour is
          * unchanged.
          */
-        AlphaSubLevelRenderQueue.renderSurfaceDepthPrepass();
-
-        if (!FlywheelAlphaRenderState.isAlphaActive() || level == null) {
-            return;
+        if (!IrisCloakCompat.hasLateAlphaPass()) {
+            AlphaSubLevelRenderQueue.renderSurfaceDepthPrepass();
         }
 
-        VisualizationManager manager = VisualizationManager.get(level);
-        if (manager == null) {
+        if (!FlywheelAlphaRenderState.isAlphaActive() || level == null) {
             return;
         }
 
@@ -113,21 +108,10 @@ public abstract class FlywheelLevelRendererAlphaMixin {
                 deltaTracker.getGameTimeDeltaPartialTick(false)
         );
 
-        if (!(manager instanceof FlywheelVisualizationManagerAccessor accessor)) {
-            return;
-        }
-
-        var profiler = Minecraft.getInstance().getProfiler();
-        profiler.push("aero_flywheel_alpha");
-        FlywheelAlphaRenderState.setLateAlphaPass(true);
-        try {
-            // onStartLevelRender has already prepared this frame. Invoke the
-            // manager's private render stage directly rather than firing the
-            // public RenderDispatcher callback a second time.
-            accessor.aerocloakingcore$renderPreparedFrame(context);
-        } finally {
-            FlywheelAlphaRenderState.setLateAlphaPass(false);
-            profiler.pop();
+        if (IrisCloakCompat.hasLateAlphaPass()) {
+            FlywheelAlphaRenderState.enqueue(context);
+        } else {
+            FlywheelAlphaRenderState.renderLate(context);
         }
     }
 }

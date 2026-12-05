@@ -1,6 +1,7 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
 import net.fireboy.aerocloakingcore.client.BlockEntityCloakRenderQueue;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
 import net.fireboy.aerocloakingcore.client.ParticleCloakRenderQueue;
 import net.fireboy.aerocloakingcore.client.RopeCloakRenderQueue;
 
@@ -62,18 +63,20 @@ public abstract class LevelRendererAlphaBlockEntityMixin {
             profiler.pop();
         }
 
-        profiler.push("aero_rope_replay");
-        try {
-            RopeCloakRenderQueue.renderQueued();
-        } finally {
-            profiler.pop();
-        }
+        if (!IrisCloakCompat.hasLateAlphaPass()) {
+            profiler.push("aero_rope_replay");
+            try {
+                RopeCloakRenderQueue.renderQueued();
+            } finally {
+                profiler.pop();
+            }
 
-        profiler.push("aero_particle_replay");
-        try {
-            ParticleCloakRenderQueue.renderQueued(lightTexture);
-        } finally {
-            profiler.pop();
+            profiler.push("aero_particle_replay");
+            try {
+                ParticleCloakRenderQueue.renderQueued(lightTexture);
+            } finally {
+                profiler.pop();
+            }
         }
     }
 }

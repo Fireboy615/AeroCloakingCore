@@ -4,6 +4,7 @@ import net.fireboy.aerocloakingcore.network.CloakingClient;
 import net.minecraft.world.entity.player.Player;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RenderPlayerEvent;
 
 import net.fireboy.aerocloakingcore.AeroCloakingCore;
@@ -15,7 +16,17 @@ import net.fireboy.aerocloakingcore.AeroCloakingCore;
 )
 public final class CloakingRenderEvents {
 
+    private static int ticksSinceCacheCleanup;
+
     private CloakingRenderEvents() {
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(ClientTickEvent.Post event) {
+        if (++ticksSinceCacheCleanup >= 20) {
+            ticksSinceCacheCleanup = 0;
+            CloakingClient.pruneExpiredCaches();
+        }
     }
 
     @SubscribeEvent

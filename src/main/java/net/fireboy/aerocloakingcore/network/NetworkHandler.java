@@ -24,7 +24,7 @@ public final class NetworkHandler {
 
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {
-        var registrar = event.registrar("7");
+        var registrar = event.registrar("10");
 
         registrar.playToClient(
                 CloakingSyncPayload.TYPE,
@@ -126,6 +126,18 @@ public final class NetworkHandler {
                             payload.cloakConnectedSubLevels(),
                             payload.cloakRopeConnectedSubLevels()
                     );
+                }
+        );
+
+        registrar.playToServer(
+                UpdateCloakingCoreRevealDistancePayload.TYPE,
+                UpdateCloakingCoreRevealDistancePayload.STREAM_CODEC,
+                (payload, context) -> {
+                    if (context.player() instanceof ServerPlayer player
+                            && player.containerMenu instanceof CloakingCoreMenu menu
+                            && menu.containerId == payload.containerId()) {
+                        menu.applyRevealTarget(payload.fullyRevealed(), payload.revealTargetCenti());
+                    }
                 }
         );
 

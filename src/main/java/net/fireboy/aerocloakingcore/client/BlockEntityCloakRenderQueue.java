@@ -3,6 +3,7 @@ package net.fireboy.aerocloakingcore.client;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.ByteBufferBuilder;
 import com.mojang.blaze3d.vertex.PoseStack;
+import com.mojang.blaze3d.vertex.VertexConsumer;
 
 import dev.eriksonn.aeronautics.content.blocks.hot_air.hot_air_burner.HotAirBurnerBlockEntity;
 import dev.simulated_team.simulated.content.blocks.rope.rope_connector.RopeConnectorBlockEntity;
@@ -38,6 +39,8 @@ public final class BlockEntityCloakRenderQueue {
     private static final int BUFFER_SIZE = 786_432;
 
     private static final List<DeferredRender> QUEUE = new ArrayList<>();
+    private static final List<DeferredRender> IRIS_ALPHA_QUEUE = new ArrayList<>();
+    private static final List<DeferredRender> IRIS_DIRECT_EFFECTS = new ArrayList<>();
     private static final List<DeferredLinkage> LINKAGE_QUEUE = new ArrayList<>();
 
     /**
@@ -69,11 +72,15 @@ public final class BlockEntityCloakRenderQueue {
 
     public static void beginFrame() {
         QUEUE.clear();
+        IRIS_ALPHA_QUEUE.clear();
+        IRIS_DIRECT_EFFECTS.clear();
+        IrisSurfaceAlphaBuffers.clear();
         LINKAGE_QUEUE.clear();
     }
 
     public static <T extends BlockEntity> void renderDitherNow(
             BlockEntityRenderer<T> renderer,
+            BlockEntityRenderer<T> immediateRender,
             T blockEntity,
             float partialTick,
             PoseStack poseStack,
@@ -112,7 +119,7 @@ public final class BlockEntityCloakRenderQueue {
         }
 
         renderIsolated(
-                renderer,
+                immediateRender,
                 blockEntity,
                 partialTick,
                 poseStack,
@@ -125,6 +132,7 @@ public final class BlockEntityCloakRenderQueue {
 
     public static <T extends BlockEntity> void enqueueAlpha(
             BlockEntityRenderer<T> renderer,
+            BlockEntityRenderer<T> originalRender,
             T blockEntity,
             float partialTick,
             PoseStack poseStack,
@@ -133,7 +141,29 @@ public final class BlockEntityCloakRenderQueue {
             float cloakStrength,
             CloakRenderMode renderMode
     ) {
-        QUEUE.add(
+        List<DeferredRender> queue = QUEUE;
+        if (IrisCloakCompat.hasLateAlphaPass()) {
+            IrisCloakCompat.captureAttachmentView();
+            if (renderMode.usesSurfaceDepthPrepass()) {
+                var previousShader = RenderSystem.getShader();
+                try {
+                    IrisSurfaceAlphaBuffers.capture(cloakStrength, 0.0F, 1.0F - cloakStrength,
+                            buffers -> originalRender.render(blockEntity, partialTick, poseStack,
+                                    buffers, packedLight, packedOverlay));
+                } finally {
+                    RenderSystem.setShader(() -> previousShader);
+                }
+                // Aeronautics submits a separate procedural flame directly to
+                // Veil. Replay only that effect once the main target is ready.
+                if (!(blockEntity instanceof HotAirBurnerBlockEntity)) {
+                    return;
+                }
+                queue = IRIS_DIRECT_EFFECTS;
+            } else {
+                queue = IRIS_ALPHA_QUEUE;
+            }
+        }
+        queue.add(
                 new DeferredRender(
                         castRenderer(renderer),
                         blockEntity,
@@ -156,18 +186,43 @@ public final class BlockEntityCloakRenderQueue {
             int packedOverlay,
             TransmissionLinkageCloakCompat.Gradient gradient
     ) {
+        IrisCloakCompat.captureAttachmentView();
         LINKAGE_QUEUE.add(new DeferredLinkage(
                 castRenderer(renderer), blockEntity, partialTick,
                 copyPoseStack(poseStack), packedLight, packedOverlay, gradient
         ));
     }
 
-    public static boolean isEmpty() {
-        return QUEUE.isEmpty() && LINKAGE_QUEUE.isEmpty();
+    static boolean hasIrisAlphaQueued() {
+        return !IRIS_ALPHA_QUEUE.isEmpty() || !IRIS_DIRECT_EFFECTS.isEmpty()
+                || !LINKAGE_QUEUE.isEmpty() || IrisSurfaceAlphaBuffers.hasDraws();
     }
 
     public static void renderQueued() {
-        if (QUEUE.isEmpty() && LINKAGE_QUEUE.isEmpty()) {
+        renderQueued(QUEUE, !IrisCloakCompat.hasLateAlphaPass());
+    }
+
+    static void renderIrisAlphaQueued() {
+        renderQueued(IRIS_ALPHA_QUEUE, false);
+    }
+
+    static void renderIrisSurfaceQueued() {
+        IrisSurfaceAlphaBuffers.renderLate();
+        try {
+            for (DeferredRender effect : IRIS_DIRECT_EFFECTS) {
+                Minecraft.getInstance().getMainRenderTarget().bindWrite(false);
+                effect.renderer().render(effect.blockEntity(), effect.partialTick(), effect.poseStack(),
+                        layer -> DiscardedVertex.INSTANCE, effect.packedLight(), effect.packedOverlay());
+            }
+        } finally {
+            IRIS_DIRECT_EFFECTS.clear();
+        }
+        renderQueued(IRIS_DIRECT_EFFECTS, true);
+    }
+
+    private static void renderQueued(List<DeferredRender> queue, boolean drawLinkages) {
+        boolean hasLinkages = drawLinkages && !LINKAGE_QUEUE.isEmpty();
+        if (queue.isEmpty() && !hasLinkages) {
             return;
         }
 
@@ -183,21 +238,21 @@ public final class BlockEntityCloakRenderQueue {
 
             RenderSystem.depthMask(true);
 
-            for (int i = 0; i < QUEUE.size();) {
-                DeferredRender deferred = QUEUE.get(i);
+            for (int i = 0; i < queue.size();) {
+                DeferredRender deferred = queue.get(i);
 
                 // Preserve queue order and shader state. Only neighbouring
                 // Simulated rope BERs with identical ALPHA cloak parameters
                 // can share a batch; non-rope/Burner draws remain isolated.
                 if (isRopeBatchCandidate(deferred)) {
                     int end = i + 1;
-                    while (end < QUEUE.size()
-                            && sameRopeBatch(deferred, QUEUE.get(end))) {
+                    while (end < queue.size()
+                            && sameRopeBatch(deferred, queue.get(end))) {
                         end++;
                     }
 
                     if (end - i > 1) {
-                        renderRopesBatched(i, end, deferred);
+                        renderRopesBatched(queue, i, end, deferred);
                         i = end;
                         continue;
                     }
@@ -220,12 +275,14 @@ public final class BlockEntityCloakRenderQueue {
             // through the per-endpoint fading adapter. Their gradients are
             // already baked into the vertex alpha, so a single neutral cloak
             // shader state and a single late buffer flush can serve the batch.
-            if (!LINKAGE_QUEUE.isEmpty()) {
+            if (hasLinkages) {
                 renderLinkagesBatched();
             }
         } finally {
-            QUEUE.clear();
-            LINKAGE_QUEUE.clear();
+            queue.clear();
+            if (drawLinkages) {
+                LINKAGE_QUEUE.clear();
+            }
 
             Minecraft.getInstance()
                     .getMainRenderTarget()
@@ -319,7 +376,7 @@ public final class BlockEntityCloakRenderQueue {
      * connector knot and rotating winch components are combined here.
      */
     private static void renderRopesBatched(
-            int first, int end, DeferredRender settings
+            List<DeferredRender> queue, int first, int end, DeferredRender settings
     ) {
         var profiler = Minecraft.getInstance().getProfiler();
         profiler.push("aero_rope_ber_batch");
@@ -331,7 +388,7 @@ public final class BlockEntityCloakRenderQueue {
 
             try {
                 for (int i = first; i < end; i++) {
-                    DeferredRender deferred = QUEUE.get(i);
+                    DeferredRender deferred = queue.get(i);
                     profiler.push(profileName(deferred.blockEntity()));
                     try {
                         profiler.push("aero_ber_geometry");
@@ -467,6 +524,17 @@ public final class BlockEntityCloakRenderQueue {
 
         private final MultiBufferSource.BufferSource source =
                 MultiBufferSource.immediate(backing);
+    }
+
+    private enum DiscardedVertex implements VertexConsumer {
+        INSTANCE;
+
+        @Override public VertexConsumer addVertex(float x, float y, float z) { return this; }
+        @Override public VertexConsumer setColor(int r, int g, int b, int a) { return this; }
+        @Override public VertexConsumer setUv(float u, float v) { return this; }
+        @Override public VertexConsumer setUv1(int u, int v) { return this; }
+        @Override public VertexConsumer setUv2(int u, int v) { return this; }
+        @Override public VertexConsumer setNormal(float x, float y, float z) { return this; }
     }
 
     private record DeferredRender(

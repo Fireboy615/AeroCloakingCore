@@ -1,10 +1,10 @@
 package net.fireboy.aerocloakingcore.mixin.client;
 
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
-import com.mojang.blaze3d.vertex.BufferUploader;
 import com.mojang.blaze3d.vertex.MeshData;
-import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 
 import dev.ryanhcode.sable.Sable;
@@ -16,6 +16,8 @@ import dev.ryanhcode.sable.sublevel.SubLevel;
 import net.fireboy.aerocloakingcore.client.CloakedParticleVertexConsumer;
 import net.fireboy.aerocloakingcore.client.CloakRenderMode;
 import net.fireboy.aerocloakingcore.client.EntityCloakRenderState;
+import net.fireboy.aerocloakingcore.client.IrisCloakCompat;
+import net.fireboy.aerocloakingcore.client.IrisParticleBatches;
 import net.fireboy.aerocloakingcore.client.ParticleCloakShader;
 import net.fireboy.aerocloakingcore.client.ParticleCloakRenderQueue;
 import net.fireboy.aerocloakingcore.network.CloakingClient;
@@ -28,7 +30,6 @@ import net.minecraft.client.particle.ParticleRenderType;
 import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.client.renderer.culling.Frustum;
-import net.minecraft.client.renderer.texture.TextureManager;
 
 import org.lwjgl.opengl.GL11C;
 import org.lwjgl.opengl.GL14C;
@@ -38,7 +39,6 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 import java.util.Map;
@@ -92,6 +92,8 @@ public abstract class ParticleEngineCloakMixin {
     @Unique
     private boolean aerocloakingcore$currentBatchNeedsBlend;
 
+    @Unique
+    private final IrisParticleBatches aerocloakingcore$irisParticles = new IrisParticleBatches();
 
     /** Capture before Sable performs its initial plot-space -> world-space kick. */
     @Inject(method = "add", at = @At("HEAD"))
@@ -161,25 +163,27 @@ public abstract class ParticleEngineCloakMixin {
     }
 
 
-    /** Reset per-batch state without changing Minecraft's batch order. */
-    @Redirect(
+    /**
+     * Reset once per particle pass, independently of ParticleRenderType.begin.
+     * Recolor Tablet redirects that same begin invocation to reset its own
+     * state. Hooking it with @Redirect here prevented both mods from loading.
+     */
+    @Inject(
             method = "render(Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;Ljava/util/function/Predicate;)V",
-            require = 1,
-            at = @At(
-                    value = "INVOKE",
-                    target = "Lnet/minecraft/client/particle/ParticleRenderType;begin(Lcom/mojang/blaze3d/vertex/Tesselator;Lnet/minecraft/client/renderer/texture/TextureManager;)Lcom/mojang/blaze3d/vertex/BufferBuilder;"
-            )
+            at = @At("HEAD")
     )
-    private BufferBuilder aerocloakingcore$beginParticleBatch(
-            ParticleRenderType renderType,
-            Tesselator tesselator,
-            TextureManager textureManager
+    private void aerocloakingcore$resetParticlePass(
+            LightTexture lightTexture,
+            Camera camera,
+            float partialTick,
+            Frustum frustum,
+            Predicate<Particle> particleFilter,
+            CallbackInfo ci
     ) {
-        aerocloakingcore$currentRenderType = renderType;
+        aerocloakingcore$irisParticles.clear();
+        aerocloakingcore$currentRenderType = null;
         aerocloakingcore$currentBatchHasEncodedCloak = false;
         aerocloakingcore$currentBatchNeedsBlend = false;
-
-        return renderType.begin(tesselator, textureManager);
     }
 
 
@@ -189,7 +193,7 @@ public abstract class ParticleEngineCloakMixin {
      * The full-cloak early return is kept because zero-alpha particle geometry
      * would still write depth in several vanilla particle sheets.
      */
-    @Redirect(
+    @WrapOperation(
             method = "render(Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;Ljava/util/function/Predicate;)V",
             require = 1,
             at = @At(
@@ -201,12 +205,23 @@ public abstract class ParticleEngineCloakMixin {
             Particle particle,
             VertexConsumer buffer,
             Camera camera,
-            float partialTick
+            float partialTick,
+            Operation<Void> original
     ) {
+        // ParticleEngine groups particles by their render type. Recover the
+        // active sheet here rather than redirecting ParticleRenderType.begin,
+        // which Recolor Tablet also redirects.
+        ParticleRenderType renderType = particle.getRenderType();
+        if (aerocloakingcore$currentRenderType != renderType) {
+            aerocloakingcore$currentRenderType = renderType;
+            aerocloakingcore$currentBatchHasEncodedCloak = false;
+            aerocloakingcore$currentBatchNeedsBlend = false;
+        }
+
         ClientSubLevel origin = aerocloakingcore$getParticleOrigin(particle);
 
         if (origin == null) {
-            particle.render(buffer, camera, partialTick);
+            original.call(particle, buffer, camera, partialTick);
             return;
         }
 
@@ -214,7 +229,7 @@ public abstract class ParticleEngineCloakMixin {
                 CloakingClient.getViewerCloakStrength(origin);
 
         if (cloakStrength <= 0.001F) {
-            particle.render(buffer, camera, partialTick);
+            original.call(particle, buffer, camera, partialTick);
             return;
         }
 
@@ -222,13 +237,12 @@ public abstract class ParticleEngineCloakMixin {
             return;
         }
 
-        CloakRenderMode renderMode =
-                CloakingClient.getRenderMode(origin);
-
         boolean builtInParticleBatch =
                 aerocloakingcore$usesAeroParticleShader(
                         aerocloakingcore$currentRenderType
                 );
+        CloakRenderMode renderMode = builtInParticleBatch
+                ? CloakingClient.getWorldAlphaRenderMode(origin) : CloakingClient.getRenderMode(origin);
 
         /*
          * True-alpha particle geometry must not be submitted in Minecraft's
@@ -239,13 +253,14 @@ public abstract class ParticleEngineCloakMixin {
          * remains in the normal particle pass and keeps its working ordering.
          */
         if (builtInParticleBatch && renderMode.isAlpha()) {
-            ParticleCloakRenderQueue.enqueueAlpha(
-                    particle,
-                    aerocloakingcore$currentRenderType,
-                    origin,
-                    camera,
-                    partialTick
-            );
+            ParticleCloakRenderQueue.capture(cloakStrength, renderMode,
+                    consumer -> original.call(particle, consumer, camera, partialTick));
+            return;
+        }
+
+        if (builtInParticleBatch && IrisCloakCompat.isActive()) {
+            aerocloakingcore$irisParticles.add(cloakStrength,
+                    consumer -> original.call(particle, consumer, camera, partialTick));
             return;
         }
 
@@ -277,7 +292,8 @@ public abstract class ParticleEngineCloakMixin {
         );
 
         try {
-            particle.render(
+            original.call(
+                    particle,
                     cloakedBuffer,
                     camera,
                     partialTick
@@ -288,6 +304,17 @@ public abstract class ParticleEngineCloakMixin {
     }
 
 
+    @WrapOperation(
+            method = "render(Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;Ljava/util/function/Predicate;)V",
+            at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/vertex/BufferBuilder;build()Lcom/mojang/blaze3d/vertex/MeshData;")
+    )
+    private MeshData aerocloakingcore$drawIrisParticleBatches(BufferBuilder builder, Operation<MeshData> original) {
+        // The sheet's texture and Iris phase are still active, even when its original batch is empty.
+        ParticleCloakRenderQueue.finishBatch();
+        aerocloakingcore$irisParticles.draw();
+        return original.call(builder);
+    }
+
     /**
      * Draw the existing particle batch with Aero's dedicated particle shader
      * only when that batch actually contains encoded cloaked particles.
@@ -297,7 +324,7 @@ public abstract class ParticleEngineCloakMixin {
      * selected shader are restored immediately after the draw so no particle
      * state leaks into water/cloud/terrain rendering.
      */
-    @Redirect(
+    @WrapOperation(
             method = "render(Lnet/minecraft/client/renderer/LightTexture;Lnet/minecraft/client/Camera;FLnet/minecraft/client/renderer/culling/Frustum;Ljava/util/function/Predicate;)V",
             require = 1,
             at = @At(
@@ -306,7 +333,8 @@ public abstract class ParticleEngineCloakMixin {
             )
     )
     private void aerocloakingcore$drawParticleBatchWithCloak(
-            MeshData meshData
+            MeshData meshData,
+            Operation<Void> original
     ) {
         ShaderInstance cloakShader = ParticleCloakShader.get();
 
@@ -351,7 +379,7 @@ public abstract class ParticleEngineCloakMixin {
         }
 
         try {
-            BufferUploader.drawWithShader(meshData);
+            original.call(meshData);
         } finally {
             if (useCloakShader && previousShader != null) {
                 RenderSystem.setShader(() -> previousShader);

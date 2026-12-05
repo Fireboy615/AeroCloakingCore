@@ -67,7 +67,7 @@ public abstract class FlywheelBlockEntityStorageMixin {
                 Math.min(1.0F, CloakingClient.getViewerCloakStrength(subLevel))
         );
 
-        CloakRenderMode renderMode = CloakingClient.getRenderMode(subLevel);
+        CloakRenderMode renderMode = CloakingClient.getWorldAlphaRenderMode(subLevel);
 
         /*
          * Signed Flywheel cloak signal:
